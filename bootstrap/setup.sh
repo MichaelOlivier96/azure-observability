@@ -1,24 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Idempotent Day-0 Azure bootstrap for MichaelOlivier96/azure-terraform-cicd.
+# Idempotent Day-0 Azure bootstrap for MichaelOlivier96/azure-observability.
 # Provisions:
-#   1. Bootstrap Resource Group (Storage Account for tfstate, RBAC Key Vault, Plan/Apply UAMIs)
+#   1. Bootstrap Resource Group (Storage Account for tfstate, RBAC Key Vault, Plan/Apply/Router UAMIs)
 #   2. Pre-created Workload Resource Group (so CI/CD UAMIs stay scoped to RG-level RBAC)
-#   3. OIDC Federated Identity Credentials & least-privilege RBAC assignments
+#   3. Key Vault secrets (db-admin-password + github-incident-pat) seeded before secret-scoped RBAC
+#   4. OIDC Federated Identity Credentials (plan/apply only) & 3-identity least-privilege RBAC
 
 LOCATION="${LOCATION:-southafricanorth}"
-BOOTSTRAP_RG="${BOOTSTRAP_RG:-tfcicd-bootstrap-rg}"
-WORKLOAD_RG="${WORKLOAD_RG:-twotier-dev-rg}"
+BOOTSTRAP_RG="${BOOTSTRAP_RG:-obs-bootstrap-rg}"
+WORKLOAD_RG="${WORKLOAD_RG:-obs-dev-rg}"
 GITHUB_OWNER="${GITHUB_OWNER:-MichaelOlivier96}"
-GITHUB_REPO="${GITHUB_REPO:-azure-terraform-cicd}"
+GITHUB_REPO="${GITHUB_REPO:-azure-observability}"
 GITHUB_ENV="${GITHUB_ENV:-production}"
 OIDC_SUB_PREFIX="${OIDC_SUB_PREFIX:-}"
 STATE_CONTAINER="${STATE_CONTAINER:-tfstate}"
 DB_SECRET_NAME="${DB_SECRET_NAME:-db-admin-password}"
+GITHUB_PAT_SECRET_NAME="${GITHUB_PAT_SECRET_NAME:-github-incident-pat}"
 
-PLAN_IDENTITY_NAME="${PLAN_IDENTITY_NAME:-uami-tfcicd-plan}"
-APPLY_IDENTITY_NAME="${APPLY_IDENTITY_NAME:-uami-tfcicd-apply}"
+PLAN_IDENTITY_NAME="${PLAN_IDENTITY_NAME:-uami-obs-plan}"
+APPLY_IDENTITY_NAME="${APPLY_IDENTITY_NAME:-uami-obs-apply}"
+ROUTER_IDENTITY_NAME="${ROUTER_IDENTITY_NAME:-uami-obs-router}"
+CALLBACK_READER_ROLE_NAME="${CALLBACK_READER_ROLE_NAME:-Obs Logic App Callback Reader}"
 
 log() {
   printf '[bootstrap] %s\n' "$*" >&2
@@ -99,6 +103,49 @@ ensure_federated_cred() {
   fi
 }
 
+ensure_callback_reader_role() {
+  local role_def_json
+  read -r -d '' role_def_json <<EOF || true
+{
+  "Name": "${CALLBACK_READER_ROLE_NAME}",
+  "IsCustom": true,
+  "Description": "Read-only permission to call listCallbackUrl on Logic App triggers during Terraform plan state refresh in ${WORKLOAD_RG}.",
+  "Actions": [
+    "Microsoft.Logic/workflows/triggers/listCallbackUrl/action"
+  ],
+  "NotActions": [],
+  "DataActions": [],
+  "NotDataActions": [],
+  "AssignableScopes": [
+    "${WORKLOAD_RG_ID}"
+  ]
+}
+EOF
+
+  local existing_count
+  existing_count=$(az role definition list \
+    --custom-role-only true \
+    --name "$CALLBACK_READER_ROLE_NAME" \
+    --query "length(@)" -o tsv)
+
+  if [[ "$existing_count" == "0" ]]; then
+    log "Creating custom RBAC role '${CALLBACK_READER_ROLE_NAME}' scoped to '${WORKLOAD_RG}'"
+    az role definition create --role-definition "$role_def_json" >/dev/null
+  else
+    local scope_present
+    scope_present=$(az role definition list \
+      --custom-role-only true \
+      --name "$CALLBACK_READER_ROLE_NAME" \
+      --query "[0].assignableScopes[?@=='${WORKLOAD_RG_ID}'] | length(@)" -o tsv)
+    if [[ "$scope_present" == "0" ]]; then
+      log "Updating custom RBAC role '${CALLBACK_READER_ROLE_NAME}' assignable scope to '${WORKLOAD_RG}'"
+      az role definition update --role-definition "$role_def_json" >/dev/null
+    else
+      log "Custom RBAC role '${CALLBACK_READER_ROLE_NAME}' already exists for '${WORKLOAD_RG}'"
+    fi
+  fi
+}
+
 command -v az >/dev/null 2>&1 || { echo "Azure CLI (az) is required." >&2; exit 1; }
 command -v openssl >/dev/null 2>&1 || { echo "openssl is required." >&2; exit 1; }
 
@@ -123,13 +170,13 @@ done
 
 WORKLOAD_RG_ID=$(az group show -n "$WORKLOAD_RG" --query id -o tsv)
 
-# 2. Unique suffix (reuses existing sttfcicd* storage account suffix if re-run)
+# 2. Unique suffix (reuses existing stobs* storage account suffix if re-run)
 if [[ -z "${SUFFIX:-}" ]]; then
   EXISTING_SA=$(az storage account list \
     -g "$BOOTSTRAP_RG" \
-    --query "[?starts_with(name, 'sttfcicd')].name | [0]" -o tsv)
+    --query "[?starts_with(name, 'stobs')].name | [0]" -o tsv)
   if [[ -n "$EXISTING_SA" ]]; then
-    SUFFIX="${EXISTING_SA#sttfcicd}"
+    SUFFIX="${EXISTING_SA#stobs}"
     log "Reusing existing bootstrap suffix '${SUFFIX}' from storage account '${EXISTING_SA}'"
   else
     SUFFIX=$(openssl rand -hex 3)
@@ -137,8 +184,8 @@ if [[ -z "${SUFFIX:-}" ]]; then
   fi
 fi
 
-SA_NAME="sttfcicd${SUFFIX}"
-KV_NAME="kv-tfcicd-${SUFFIX}"
+SA_NAME="stobs${SUFFIX}"
+KV_NAME="kv-obs-${SUFFIX}"
 
 # 3. Hardened Storage Account for Terraform Remote State
 if az storage account show -g "$BOOTSTRAP_RG" -n "$SA_NAME" >/dev/null 2>&1; then
@@ -185,7 +232,7 @@ fi
 
 CONTAINER_SCOPE="${SA_ID}/blobServices/default/containers/${STATE_CONTAINER}"
 
-# 4. RBAC-Enabled Azure Key Vault (stores db-admin-password only; SSH public key lives in vars.SSH_PUBLIC_KEY)
+# 4. RBAC-Enabled Azure Key Vault (secrets seeded BEFORE secret-scoped RBAC role assignments)
 if az keyvault show -g "$BOOTSTRAP_RG" -n "$KV_NAME" >/dev/null 2>&1; then
   log "Key Vault '${KV_NAME}' already exists"
 else
@@ -201,10 +248,11 @@ else
 fi
 
 KV_ID=$(az keyvault show -g "$BOOTSTRAP_RG" -n "$KV_NAME" --query id -o tsv)
+KV_URI=$(az keyvault show -g "$BOOTSTRAP_RG" -n "$KV_NAME" --query properties.vaultUri -o tsv)
 ensure_role_assignment "$SIGNED_IN_USER_OBJECT_ID" "User" "Key Vault Reader" "$KV_ID"
 ensure_role_assignment "$SIGNED_IN_USER_OBJECT_ID" "User" "Key Vault Secrets Officer" "$KV_ID"
 
-EXISTING_SECRET_COUNT=$(retry_cmd az keyvault secret list \
+EXISTING_DB_SECRET_COUNT=$(retry_cmd az keyvault secret list \
   --vault-name "$KV_NAME" \
   --query "[?name=='${DB_SECRET_NAME}'] | length(@)" -o tsv)
 
@@ -215,7 +263,7 @@ if [[ -n "${DB_ADMIN_PASSWORD:-}" ]]; then
     --name "$DB_SECRET_NAME" \
     --value "$DB_ADMIN_PASSWORD" >/dev/null
   unset DB_ADMIN_PASSWORD
-elif [[ "$EXISTING_SECRET_COUNT" != "0" ]]; then
+elif [[ "$EXISTING_DB_SECRET_COUNT" != "0" ]]; then
   log "Key Vault secret '${DB_SECRET_NAME}' already exists (skipping)"
 else
   read -r -s -p "Enter PostgreSQL admin password for Key Vault '${KV_NAME}' (leave blank to auto-generate): " INPUT_DB_PASSWORD
@@ -231,8 +279,35 @@ else
   unset INPUT_DB_PASSWORD
 fi
 
-# 5. Dual User-Assigned Managed Identities (Read-Only Plan vs. Production-Gated Apply)
-for identity in "$PLAN_IDENTITY_NAME" "$APPLY_IDENTITY_NAME"; do
+EXISTING_PAT_SECRET_COUNT=$(retry_cmd az keyvault secret list \
+  --vault-name "$KV_NAME" \
+  --query "[?name=='${GITHUB_PAT_SECRET_NAME}'] | length(@)" -o tsv)
+
+if [[ -n "${GITHUB_INCIDENT_PAT:-}" ]]; then
+  log "Seeding Key Vault secret '${GITHUB_PAT_SECRET_NAME}' from GITHUB_INCIDENT_PAT environment variable"
+  retry_cmd az keyvault secret set \
+    --vault-name "$KV_NAME" \
+    --name "$GITHUB_PAT_SECRET_NAME" \
+    --value "$GITHUB_INCIDENT_PAT" >/dev/null
+  unset GITHUB_INCIDENT_PAT
+elif [[ "$EXISTING_PAT_SECRET_COUNT" != "0" ]]; then
+  log "Key Vault secret '${GITHUB_PAT_SECRET_NAME}' already exists (skipping)"
+else
+  read -r -s -p "Enter GitHub Fine-Grained PAT (Issues: Read & write on ${GITHUB_OWNER}/${GITHUB_REPO}) for '${KV_NAME}': " INPUT_GITHUB_PAT
+  echo
+  if [[ -z "$INPUT_GITHUB_PAT" ]]; then
+    log "ERROR: A GitHub Fine-Grained PAT scoped strictly to 'Issues: Read and write' on ${GITHUB_OWNER}/${GITHUB_REPO} is required (or pass GITHUB_INCIDENT_PAT=...)."
+    exit 1
+  fi
+  retry_cmd az keyvault secret set \
+    --vault-name "$KV_NAME" \
+    --name "$GITHUB_PAT_SECRET_NAME" \
+    --value "$INPUT_GITHUB_PAT" >/dev/null
+  unset INPUT_GITHUB_PAT
+fi
+
+# 5. Three User-Assigned Managed Identities (Plan, Apply, and Runtime Incident Router)
+for identity in "$PLAN_IDENTITY_NAME" "$APPLY_IDENTITY_NAME" "$ROUTER_IDENTITY_NAME"; do
   if az identity show -g "$BOOTSTRAP_RG" -n "$identity" >/dev/null 2>&1; then
     log "Managed Identity '${identity}' already exists"
   else
@@ -249,8 +324,10 @@ PLAN_CLIENT_ID=$(az identity show -g "$BOOTSTRAP_RG" -n "$PLAN_IDENTITY_NAME" --
 PLAN_PRINCIPAL_ID=$(az identity show -g "$BOOTSTRAP_RG" -n "$PLAN_IDENTITY_NAME" --query principalId -o tsv)
 APPLY_CLIENT_ID=$(az identity show -g "$BOOTSTRAP_RG" -n "$APPLY_IDENTITY_NAME" --query clientId -o tsv)
 APPLY_PRINCIPAL_ID=$(az identity show -g "$BOOTSTRAP_RG" -n "$APPLY_IDENTITY_NAME" --query principalId -o tsv)
+ROUTER_IDENTITY_ID=$(az identity show -g "$BOOTSTRAP_RG" -n "$ROUTER_IDENTITY_NAME" --query id -o tsv)
+ROUTER_PRINCIPAL_ID=$(az identity show -g "$BOOTSTRAP_RG" -n "$ROUTER_IDENTITY_NAME" --query principalId -o tsv)
 
-# 6. OIDC Federated Identity Credentials (supports GitHub immutable OIDC subjects)
+# 6. OIDC Federated Identity Credentials (Plan & Apply ONLY; uami-obs-router has ZERO OIDC trust)
 if [[ -z "$OIDC_SUB_PREFIX" ]] && command -v gh >/dev/null 2>&1; then
   OIDC_SUB_PREFIX=$(gh api "repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/oidc/customization/sub" \
     --jq '.sub_claim_prefix // empty' 2>/dev/null || true)
@@ -262,16 +339,28 @@ ensure_federated_cred "$PLAN_IDENTITY_NAME" "github-pr" "${OIDC_SUB_PREFIX}:pull
 ensure_federated_cred "$PLAN_IDENTITY_NAME" "github-main" "${OIDC_SUB_PREFIX}:ref:refs/heads/main"
 ensure_federated_cred "$APPLY_IDENTITY_NAME" "github-prod-env" "${OIDC_SUB_PREFIX}:environment:${GITHUB_ENV}"
 
-# 7. Least-Privilege RBAC Assignments
+# 7. Custom Role + Least-Privilege Secret-Scoped RBAC Assignments (ADR-006)
+ensure_callback_reader_role
+
+DB_SECRET_SCOPE="${KV_ID}/secrets/${DB_SECRET_NAME}"
+GITHUB_PAT_SECRET_SCOPE="${KV_ID}/secrets/${GITHUB_PAT_SECRET_NAME}"
+
+# uami-obs-plan: Read-only on obs-dev-rg + listCallbackUrl/action + tfstate lease + db-admin-password only
 ensure_role_assignment "$PLAN_PRINCIPAL_ID" "ServicePrincipal" "Reader" "$WORKLOAD_RG_ID"
+retry_cmd ensure_role_assignment "$PLAN_PRINCIPAL_ID" "ServicePrincipal" "$CALLBACK_READER_ROLE_NAME" "$WORKLOAD_RG_ID"
 ensure_role_assignment "$PLAN_PRINCIPAL_ID" "ServicePrincipal" "Storage Blob Data Contributor" "$CONTAINER_SCOPE"
 ensure_role_assignment "$PLAN_PRINCIPAL_ID" "ServicePrincipal" "Key Vault Reader" "$KV_ID"
-ensure_role_assignment "$PLAN_PRINCIPAL_ID" "ServicePrincipal" "Key Vault Secrets User" "$KV_ID"
+ensure_role_assignment "$PLAN_PRINCIPAL_ID" "ServicePrincipal" "Key Vault Secrets User" "$DB_SECRET_SCOPE"
 
+# uami-obs-apply: Contributor on obs-dev-rg + attach uami-obs-router only + tfstate + db-admin-password only
 ensure_role_assignment "$APPLY_PRINCIPAL_ID" "ServicePrincipal" "Contributor" "$WORKLOAD_RG_ID"
+ensure_role_assignment "$APPLY_PRINCIPAL_ID" "ServicePrincipal" "Managed Identity Operator" "$ROUTER_IDENTITY_ID"
 ensure_role_assignment "$APPLY_PRINCIPAL_ID" "ServicePrincipal" "Storage Blob Data Contributor" "$CONTAINER_SCOPE"
 ensure_role_assignment "$APPLY_PRINCIPAL_ID" "ServicePrincipal" "Key Vault Reader" "$KV_ID"
-ensure_role_assignment "$APPLY_PRINCIPAL_ID" "ServicePrincipal" "Key Vault Secrets User" "$KV_ID"
+ensure_role_assignment "$APPLY_PRINCIPAL_ID" "ServicePrincipal" "Key Vault Secrets User" "$DB_SECRET_SCOPE"
+
+# uami-obs-router: Runtime Logic App identity with strictly single-secret read on github-incident-pat
+ensure_role_assignment "$ROUTER_PRINCIPAL_ID" "ServicePrincipal" "Key Vault Secrets User" "$GITHUB_PAT_SECRET_SCOPE"
 
 cat <<EOF
 
@@ -288,20 +377,26 @@ Bootstrap complete!
    TF_STATE_STORAGE_ACCOUNT = ${SA_NAME}
    TF_STATE_CONTAINER       = ${STATE_CONTAINER}
    TF_KEY_VAULT_ID          = ${KV_ID}
+   TF_KEY_VAULT_URI         = ${KV_URI}
+   TF_ROUTER_UAMI_ID        = ${ROUTER_IDENTITY_ID}
+   OPERATOR_ALERT_EMAIL     = <your ops notification email>
 
 2) GitHub Repository Variable (Settings -> Secrets and variables -> Actions -> Variables):
    SSH_PUBLIC_KEY           = <paste a dedicated lab ~/.ssh/id_ed25519.pub>
 
-3) Local Phase 2 terraform.tfvars values (gitignored):
-   subscription_id = "${SUBSCRIPTION_ID}"
-   key_vault_id    = "${KV_ID}"
-   ssh_public_key  = "<your lab SSH public key>"
+3) Local terraform.tfvars values (gitignored):
+   subscription_id      = "${SUBSCRIPTION_ID}"
+   key_vault_id         = "${KV_ID}"
+   key_vault_uri        = "${KV_URI}"
+   router_uami_id       = "${ROUTER_IDENTITY_ID}"
+   operator_alert_email = "<your ops notification email>"
+   ssh_public_key       = "<your lab SSH public key>"
 
-4) Phase 2 backend.tf values:
+4) Local backend.local.hcl values (gitignored):
    resource_group_name  = "${BOOTSTRAP_RG}"
    storage_account_name = "${SA_NAME}"
    container_name       = "${STATE_CONTAINER}"
-   key                  = "two-tier-vnet.tfstate"
+   key                  = "azure-observability.tfstate"
    use_azuread_auth     = true
 ====================================================================
 EOF
