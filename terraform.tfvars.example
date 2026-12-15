@@ -1,0 +1,35 @@
+# Copy this file to terraform.tfvars (which is gitignored) and fill in your values.
+# Never commit terraform.tfvars or secrets to version control.
+
+# Optional: leave commented out if using `export ARM_SUBSCRIPTION_ID="..."` or `az account set`
+# subscription_id = "00000000-0000-0000-0000-000000000000"
+
+project_name = "twotier"
+environment  = "dev"
+location     = "southafricanorth"
+
+vnet_address_space    = ["10.10.0.0/16"]
+public_subnet_prefix  = ["10.10.1.0/24"]
+private_subnet_prefix = ["10.10.2.0/24"]
+
+web_vm_size    = "Standard_B2as_v2"
+admin_username = "azureadmin"
+
+# Required by azurerm_linux_virtual_machine even with public SSH closed.
+# Generate one locally with: ssh-keygen -t ed25519
+ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleReplaceWithYourPublicKey your-email@example.com"
+
+db_admin_username = "psqladmin"
+# Azure Key Vault Resource ID printed by bootstrap/setup.sh
+key_vault_id              = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/tfcicd-bootstrap-rg/providers/Microsoft.KeyVault/vaults/kv-tfcicd-xxxxxx"
+db_admin_password_version = 1
+
+db_sku_name   = "GP_Standard_D2s_v3"
+db_version    = "16"
+db_storage_mb = 32768
+db_name       = "appdb"
+
+tags = {
+  managed_by = "terraform"
+  project    = "azure-terraform-cicd"
+}

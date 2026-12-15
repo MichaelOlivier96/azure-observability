@@ -1,0 +1,22 @@
+# Trivy IaC misconfiguration suppressions (ADR-006).
+# Only verified, intentional Project #1 lab trade-offs are documented here.
+# Critical protections (such as AVD-AZU-0050 blocking public SSH port 22 and
+# AVD-AZU-0022 blocking public PostgreSQL access) remain strictly enforced.
+
+# modules/network/main.tf: Intentionally permits inbound TCP port 80 from Internet
+# to the public Nginx demo VM (Allow-HTTP-Inbound). Production deployments terminate
+# TLS behind Azure Application Gateway or Azure Front Door instead of direct VM HTTP.
+AVD-AZU-0047
+
+# modules/database/main.tf: PostgreSQL server parameter logging and connection throttling
+# configurations are intentionally omitted from the Project #1 baseline and deferred to
+# Project #3 (Observability & Incident Routing).
+AVD-AZU-0019
+AVD-AZU-0021
+AVD-AZU-0024
+
+# modules/database/main.tf: Azure Database for PostgreSQL 16 Flexible Server enforces TLS 1.2+
+# (require_secure_transport = on) by default on Azure and sits inside an isolated private
+# delegated subnet (public_network_access_enabled = false); Trivy flags the absence of an
+# explicit azurerm_postgresql_flexible_server_configuration override resource.
+AVD-AZU-0026

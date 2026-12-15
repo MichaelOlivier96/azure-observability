@@ -1,0 +1,317 @@
+name: Terraform CI/CD
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: terraform-prod
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  validate-and-plan:
+    name: Validate & Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.15.9"
+          terraform_wrapper: false
+
+      - name: Terraform Format Check
+        id: fmt
+        continue-on-error: true
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Validate
+        id: validate
+        continue-on-error: true
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate -no-color
+
+      - name: Setup TFLint
+        uses: terraform-linters/setup-tflint@v6
+        with:
+          tflint_version: "latest"
+
+      - name: Run TFLint
+        id: tflint
+        continue-on-error: true
+        run: |
+          tflint --init
+          tflint --format compact
+
+      - name: Run Trivy IaC Scan
+        id: trivy
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: "config"
+          scan-ref: "."
+          format: "table"
+          severity: "CRITICAL,HIGH,MEDIUM"
+          exit-code: "1"
+
+      - name: Run Checkov IaC Scan
+        id: checkov
+        continue-on-error: true
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          config_file: .checkov.yaml
+
+      - name: Azure Login (OIDC — Plan Identity)
+        if: >-
+          steps.fmt.outcome == 'success' &&
+          steps.validate.outcome == 'success' &&
+          steps.tflint.outcome == 'success' &&
+          steps.trivy.outcome == 'success' &&
+          steps.checkov.outcome == 'success' &&
+          (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_PLAN_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Terraform Init (Remote State)
+        if: >-
+          steps.fmt.outcome == 'success' &&
+          steps.validate.outcome == 'success' &&
+          steps.tflint.outcome == 'success' &&
+          steps.trivy.outcome == 'success' &&
+          steps.checkov.outcome == 'success' &&
+          (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_CLIENT_ID: ${{ secrets.AZURE_PLAN_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          TF_STATE_RESOURCE_GROUP: ${{ secrets.TF_STATE_RESOURCE_GROUP }}
+          TF_STATE_STORAGE_ACCOUNT: ${{ secrets.TF_STATE_STORAGE_ACCOUNT }}
+          TF_STATE_CONTAINER: ${{ secrets.TF_STATE_CONTAINER }}
+        run: |
+          terraform init -reconfigure -input=false \
+            -backend-config="resource_group_name=${TF_STATE_RESOURCE_GROUP}" \
+            -backend-config="storage_account_name=${TF_STATE_STORAGE_ACCOUNT}" \
+            -backend-config="container_name=${TF_STATE_CONTAINER}"
+
+      - name: Terraform Plan
+        id: plan
+        if: >-
+          steps.fmt.outcome == 'success' &&
+          steps.validate.outcome == 'success' &&
+          steps.tflint.outcome == 'success' &&
+          steps.trivy.outcome == 'success' &&
+          steps.checkov.outcome == 'success' &&
+          (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+        continue-on-error: true
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_CLIENT_ID: ${{ secrets.AZURE_PLAN_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          TF_VAR_key_vault_id: ${{ secrets.TF_KEY_VAULT_ID }}
+          TF_VAR_ssh_public_key: ${{ vars.SSH_PUBLIC_KEY }}
+        run: |
+          set -o pipefail
+          terraform plan -no-color -lock-timeout=5m 2>&1 | tee plan.txt
+
+      - name: Post Sticky PR Comment
+        if: >-
+          always() &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        env:
+          FMT_OUTCOME: ${{ steps.fmt.outcome }}
+          VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+          TFLINT_OUTCOME: ${{ steps.tflint.outcome }}
+          TRIVY_OUTCOME: ${{ steps.trivy.outcome }}
+          CHECKOV_OUTCOME: ${{ steps.checkov.outcome }}
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+          TRIGGERING_ACTOR: ${{ github.actor }}
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- terraform-plan-comment -->';
+
+            const badge = (outcome) => {
+              if (outcome === 'success') return '✅ Passed';
+              if (outcome === 'failure' || outcome === 'cancelled' || outcome === 'timed_out') return '❌ Failed';
+              return '⏭️ Skipped';
+            };
+
+            const fmt = process.env.FMT_OUTCOME;
+            const validate = process.env.VALIDATE_OUTCOME;
+            const tflint = process.env.TFLINT_OUTCOME;
+            const trivy = process.env.TRIVY_OUTCOME;
+            const checkov = process.env.CHECKOV_OUTCOME;
+            const planOutcome = process.env.PLAN_OUTCOME;
+            const actor = process.env.TRIGGERING_ACTOR;
+
+            let planSection;
+            if (fs.existsSync('plan.txt')) {
+              let planText = fs.readFileSync('plan.txt', 'utf8').trim();
+              const maxLen = 55000;
+              if (planText.length > maxLen) {
+                planText = planText.slice(0, maxLen) + '\n\n... [Plan output truncated to fit GitHub PR comment limit; check workflow logs for full output]';
+              }
+              planSection = [
+                '<details><summary>Show Terraform Plan</summary>',
+                '',
+                '```hcl',
+                planText,
+                '```',
+                '',
+                '</details>',
+              ].join('\n');
+            } else {
+              planSection = '_Terraform plan was skipped because one or more static quality/security gates failed._';
+            }
+
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = [
+              marker,
+              '### Terraform CI/CD Checks & Plan',
+              '',
+              '| Check | Status |',
+              '| :--- | :--- |',
+              `| Terraform Format (\`fmt\`) | ${badge(fmt)} |`,
+              `| Terraform Validate (\`validate\`) | ${badge(validate)} |`,
+              `| TFLint | ${badge(tflint)} |`,
+              `| Trivy IaC Scan | ${badge(trivy)} |`,
+              `| Checkov IaC Scan | ${badge(checkov)} |`,
+              `| Terraform Plan | ${badge(planOutcome)} |`,
+              '',
+              planSection,
+              '',
+              `*Pushed by: @${actor} • Commit: \`${context.sha.slice(0, 7)}\` • [View workflow run](${runUrl})*`,
+            ].join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              per_page: 100,
+            });
+
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+      - name: Enforce Quality & Security Gates
+        if: always()
+        env:
+          FMT_OUTCOME: ${{ steps.fmt.outcome }}
+          VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+          TFLINT_OUTCOME: ${{ steps.tflint.outcome }}
+          TRIVY_OUTCOME: ${{ steps.trivy.outcome }}
+          CHECKOV_OUTCOME: ${{ steps.checkov.outcome }}
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+        run: |
+          failed=0
+          for gate in \
+            "fmt:${FMT_OUTCOME}" \
+            "validate:${VALIDATE_OUTCOME}" \
+            "tflint:${TFLINT_OUTCOME}" \
+            "trivy:${TRIVY_OUTCOME}" \
+            "checkov:${CHECKOV_OUTCOME}"; do
+            name="${gate%%:*}"
+            status="${gate#*:}"
+            if [ "${status}" != "success" ]; then
+              echo "::error::Quality/security gate '${name}' did not succeed (status: ${status})."
+              failed=1
+            fi
+          done
+
+          if [ "${PLAN_OUTCOME}" = "failure" ] || [ "${PLAN_OUTCOME}" = "cancelled" ]; then
+            echo "::error::Terraform plan failed (status: ${PLAN_OUTCOME})."
+            failed=1
+          fi
+
+          exit "${failed}"
+
+  apply:
+    name: Terraform Apply (Production)
+    needs: validate-and-plan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.15.9"
+          terraform_wrapper: false
+
+      - name: Azure Login (OIDC — Apply Identity)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_APPLY_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Terraform Init (Remote State)
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_CLIENT_ID: ${{ secrets.AZURE_APPLY_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          TF_STATE_RESOURCE_GROUP: ${{ secrets.TF_STATE_RESOURCE_GROUP }}
+          TF_STATE_STORAGE_ACCOUNT: ${{ secrets.TF_STATE_STORAGE_ACCOUNT }}
+          TF_STATE_CONTAINER: ${{ secrets.TF_STATE_CONTAINER }}
+        run: |
+          terraform init -reconfigure -input=false \
+            -backend-config="resource_group_name=${TF_STATE_RESOURCE_GROUP}" \
+            -backend-config="storage_account_name=${TF_STATE_STORAGE_ACCOUNT}" \
+            -backend-config="container_name=${TF_STATE_CONTAINER}"
+
+      - name: Terraform Apply
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_CLIENT_ID: ${{ secrets.AZURE_APPLY_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          TF_VAR_key_vault_id: ${{ secrets.TF_KEY_VAULT_ID }}
+          TF_VAR_ssh_public_key: ${{ vars.SSH_PUBLIC_KEY }}
+        run: terraform apply -auto-approve -no-color -lock-timeout=5m

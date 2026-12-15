@@ -1,0 +1,103 @@
+name: Terraform Drift Detection
+
+on:
+  schedule:
+    # Run daily at 06:00 UTC; disable before final stack teardown (ADR-007).
+    - cron: "0 6 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: terraform-prod
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  detect-drift:
+    name: Detect Infrastructure Drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.15.9"
+          terraform_wrapper: false
+
+      - name: Azure Login (OIDC — Plan Identity)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_PLAN_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Terraform Init (Remote State)
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_CLIENT_ID: ${{ secrets.AZURE_PLAN_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          TF_STATE_RESOURCE_GROUP: ${{ secrets.TF_STATE_RESOURCE_GROUP }}
+          TF_STATE_STORAGE_ACCOUNT: ${{ secrets.TF_STATE_STORAGE_ACCOUNT }}
+          TF_STATE_CONTAINER: ${{ secrets.TF_STATE_CONTAINER }}
+        run: |
+          terraform init -reconfigure -input=false \
+            -backend-config="resource_group_name=${TF_STATE_RESOURCE_GROUP}" \
+            -backend-config="storage_account_name=${TF_STATE_STORAGE_ACCOUNT}" \
+            -backend-config="container_name=${TF_STATE_CONTAINER}"
+
+      - name: Check for Drift
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_CLIENT_ID: ${{ secrets.AZURE_PLAN_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          TF_VAR_key_vault_id: ${{ secrets.TF_KEY_VAULT_ID }}
+          TF_VAR_ssh_public_key: ${{ vars.SSH_PUBLIC_KEY }}
+        run: |
+          set +e
+          terraform plan -detailed-exitcode -no-color -lock-timeout=5m 2>&1 | tee drift-plan.txt
+          EXIT_CODE=${PIPESTATUS[0]}
+          set -e
+
+          if [ "${EXIT_CODE}" -eq 0 ]; then
+            {
+              echo "### Drift Detection: No Drift Detected"
+              echo ""
+              echo "Live Azure infrastructure matches remote Terraform state."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          elif [ "${EXIT_CODE}" -eq 2 ]; then
+            {
+              echo "### Drift Detection: Out-of-Band Drift Detected (Exit Code 2)"
+              echo ""
+              echo "Live Azure resources have diverged from Terraform state or code."
+              echo ""
+              echo "<details><summary>Show Drift Plan Output</summary>"
+              echo ""
+              echo '```hcl'
+              cat drift-plan.txt
+              echo '```'
+              echo ""
+              echo "</details>"
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "::error::Infrastructure drift detected (terraform plan -detailed-exitcode returned 2)."
+            exit 2
+          else
+            {
+              echo "### Drift Detection: Execution Error (Exit Code ${EXIT_CODE})"
+              echo ""
+              echo "Terraform plan failed before drift status could be determined."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "::error::Terraform plan failed with exit code ${EXIT_CODE}."
+            exit "${EXIT_CODE}"
+          fi

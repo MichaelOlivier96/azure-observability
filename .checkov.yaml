@@ -1,0 +1,22 @@
+# Checkov IaC security policy configuration (ADR-006).
+# Intentional Project #1 lab trade-offs verified against the live CI scan are documented below;
+# critical misconfigurations (e.g., public RDP CKV_AZURE_9, public SSH CKV_AZURE_10,
+# and public DB access CKV_AZURE_179) remain strictly enforced.
+directory:
+  - .
+framework:
+  - terraform
+compact: true
+quiet: true
+soft-fail: false
+skip-check:
+  # modules/database/main.tf: geo_redundant_backup_enabled = false is an intentional Project #1 lab cost trade-off.
+  - CKV_AZURE_136
+  # modules/network/main.tf: Allow-HTTP-Inbound intentionally permits port 80 from Internet for the public Nginx demo VM (production uses Application Gateway / Front Door with TLS).
+  - CKV_AZURE_160
+  # modules/web/main.tf: allow_extension_operations remains enabled so operators can run `az vm run-command invoke` while public SSH port 22 is closed.
+  - CKV_AZURE_50
+  # modules/database/main.tf: Uses Delegated Subnet VNet Integration + Private DNS Zone (public_network_access_enabled = false), which is mutually exclusive with Private Endpoints on Flexible Server.
+  - CKV2_AZURE_57
+  # modules/web/main.tf: Public IP attached directly to the single Web VM NIC as an intentional Project #1 lab trade-off (production sits behind an Application Gateway / Load Balancer).
+  - CKV_AZURE_119
