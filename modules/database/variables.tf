@@ -65,6 +65,12 @@ variable "db_name" {
   description = "Initial application database name"
 }
 
+variable "server_parameters" {
+  type        = map(string)
+  description = "Map of PostgreSQL Flexible Server configuration parameters (name => value)"
+  default     = {}
+}
+
 variable "tags" {
   type        = map(string)
   description = "Tags applied to database resources"

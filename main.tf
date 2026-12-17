@@ -48,6 +48,7 @@ module "database" {
   postgres_version       = var.db_version
   storage_mb             = var.db_storage_mb
   db_name                = var.db_name
+  server_parameters      = var.db_server_parameters
   tags                   = local.common_tags
 }
 

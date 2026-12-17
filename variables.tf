@@ -7,7 +7,7 @@ variable "subscription_id" {
 variable "project_name" {
   type        = string
   description = "Short lowercase alphanumeric prefix used for naming resources"
-  default     = "twotier"
+  default     = "obs"
 
   validation {
     condition     = can(regex("^[a-z0-9]{2,12}$", var.project_name))
@@ -124,11 +124,23 @@ variable "db_name" {
   default     = "appdb"
 }
 
+variable "db_server_parameters" {
+  type        = map(string)
+  description = "PostgreSQL Flexible Server configuration parameters for logging, slow query auditing, and connection throttling"
+  default = {
+    log_checkpoints              = "on"
+    log_connections              = "on"
+    log_disconnections           = "on"
+    "connection_throttle.enable" = "on"
+    log_min_duration_statement   = "1000"
+  }
+}
+
 variable "tags" {
   type        = map(string)
   description = "Common tags applied across resources"
   default = {
     managed_by = "terraform"
-    project    = "azure-terraform-cicd"
+    project    = "azure-observability"
   }
 }

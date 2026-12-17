@@ -1,3 +1,8 @@
+output "db_server_id" {
+  description = "Resource ID of the PostgreSQL Flexible Server"
+  value       = azurerm_postgresql_flexible_server.this.id
+}
+
 output "db_fqdn" {
   description = "Private FQDN of the Azure Database for PostgreSQL Flexible Server"
   value       = azurerm_postgresql_flexible_server.this.fqdn
