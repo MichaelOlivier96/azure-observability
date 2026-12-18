@@ -1,0 +1,80 @@
+{
+  "version": "Notebook/1.0",
+  "items": [
+    {
+      "type": 1,
+      "content": {
+        "json": "## ${name_prefix} — Golden Signals & Two-Tier Observability\n\nLive telemetry across **Nginx (`NginxAccess_CL`)**, **Synthetic Availability (`AppAvailabilityResults`)**, **Web VM (`Perf`, `Heartbeat`, `Syslog`)**, and **PostgreSQL 16 + NSGs (`AzureDiagnostics`)**."
+      },
+      "name": "header"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "NginxAccess_CL\n| where TimeGenerated > ago(1h)\n| summarize TotalRequests = count(), Errors5xx = countif(Status >= 500), Errors4xx = countif(Status >= 400 and Status < 500), P95LatencySec = percentile(RequestTime, 95) by bin(TimeGenerated, 5m)\n| order by TimeGenerated desc",
+        "size": 0,
+        "title": "Nginx Traffic, Errors (5xx/4xx) & p95 Latency",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "crossComponentResources": [
+          "${workspace_id}"
+        ],
+        "visualization": "table"
+      },
+      "name": "nginx-golden-signals"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "AppAvailabilityResults\n| where TimeGenerated > ago(6h)\n| summarize TotalProbes = count(), Passed = countif(Success == true), AvailabilityPct = round(100.0 * countif(Success == true) / count(), 2), AvgDurationMs = round(avg(DurationMs), 1) by Location, Name\n| order by AvailabilityPct asc",
+        "size": 0,
+        "title": "External Black-Box /healthz Availability (EMEA Probes)",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "crossComponentResources": [
+          "${workspace_id}"
+        ],
+        "visualization": "table"
+      },
+      "name": "synthetic-availability"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "Perf\n| where TimeGenerated > ago(1h) and ObjectName == \"Processor\" and CounterName == \"% Processor Time\"\n| summarize AvgCPU = round(avg(CounterValue), 2), MaxCPU = round(max(CounterValue), 2) by Computer, bin(TimeGenerated, 5m)\n| join kind=leftouter (Heartbeat | summarize LastHeartbeat = max(TimeGenerated) by Computer) on Computer\n| project TimeGenerated, Computer, AvgCPU, MaxCPU, LastHeartbeat\n| order by TimeGenerated desc",
+        "size": 0,
+        "title": "Web VM CPU Saturation & Last Heartbeat",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "crossComponentResources": [
+          "${workspace_id}"
+        ],
+        "visualization": "table"
+      },
+      "name": "vm-health"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "AzureDiagnostics\n| where TimeGenerated > ago(6h) and ResourceProvider in (\"MICROSOFT.DBFORPOSTGRESQL\", \"MICROSOFT.NETWORK\")\n| project TimeGenerated, ResourceProvider, Category, Resource, Message = coalesce(Message, ruleName_s, \"\")\n| order by TimeGenerated desc\n| take 50",
+        "size": 0,
+        "title": "PostgreSQL Slow/Auth Logs & NSG Rule Audit",
+        "queryType": 0,
+        "resourceType": "microsoft.operationalinsights/workspaces",
+        "crossComponentResources": [
+          "${workspace_id}"
+        ],
+        "visualization": "table"
+      },
+      "name": "postgres-and-nsg"
+    }
+  ],
+  "isLocked": false,
+  "fallbackResourceIds": [
+    "${workspace_id}"
+  ]
+}
