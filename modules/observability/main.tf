@@ -213,13 +213,13 @@ resource "azurerm_monitor_data_collection_rule" "this" {
       source
       | extend d = parse_json(RawData)
       | project
-          TimeGenerated = coalesce(todatetime(d.time), TimeGenerated),
-          RemoteAddr    = tostring(d.remote_addr),
-          Method        = tostring(d.method),
-          Uri           = tostring(d.uri),
-          Status        = toint(d.status),
-          RequestTime   = todouble(d.request_time),
-          BytesSent     = toint(d.bytes_sent),
+          TimeGenerated = coalesce(todatetime(d["time"]), TimeGenerated),
+          RemoteAddr    = tostring(d["remote_addr"]),
+          Method        = tostring(d["method"]),
+          Uri           = tostring(d["uri"]),
+          Status        = toint(d["status"]),
+          RequestTime   = todouble(d["request_time"]),
+          BytesSent     = toint(d["bytes_sent"]),
           RawData       = tostring(RawData)
     KQL
   }
@@ -585,7 +585,7 @@ resource "azurerm_application_insights_workbook" "this" {
   resource_group_name = var.rg_name
   location            = var.location
   display_name        = "${var.name_prefix}-golden-signals-workbook"
-  source_id           = azurerm_log_analytics_workspace.this.id
+  source_id           = lower(azurerm_log_analytics_workspace.this.id)
   tags                = var.tags
 
   data_json = templatefile("${path.module}/workbook.json.tftpl", {
