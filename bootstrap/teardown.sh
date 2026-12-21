@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cleans up the Day-0 Azure bootstrap resources and empty workload Resource Group
-# after Phase 5 CI/CD workload teardown (`terraform-destroy.yml`) has completed.
+# Cleans up the Day-0 Azure bootstrap resources, custom RBAC role, and empty workload
+# Resource Group after Stage 1 CI/CD workload teardown (`terraform-destroy.yml`) completes.
 
-BOOTSTRAP_RG="${BOOTSTRAP_RG:-tfcicd-bootstrap-rg}"
-WORKLOAD_RG="${WORKLOAD_RG:-twotier-dev-rg}"
+BOOTSTRAP_RG="${BOOTSTRAP_RG:-obs-bootstrap-rg}"
+WORKLOAD_RG="${WORKLOAD_RG:-obs-dev-rg}"
+CALLBACK_READER_ROLE_NAME="${CALLBACK_READER_ROLE_NAME:-Obs Logic App Callback Reader}"
 
 AUTO_YES=false
 FORCE=false
@@ -58,6 +59,16 @@ if az group show -n "$BOOTSTRAP_RG" >/dev/null 2>&1; then
   KEY_VAULTS=$(az keyvault list -g "$BOOTSTRAP_RG" --query "[].name" -o tsv || true)
 fi
 
+LOG_WORKSPACES=""
+if az group show -n "$WORKLOAD_RG" >/dev/null 2>&1; then
+  LOG_WORKSPACES=$(az monitor log-analytics workspace list -g "$WORKLOAD_RG" --query "[].name" -o tsv 2>/dev/null || true)
+fi
+
+CUSTOM_ROLE_ID=$(az role definition list \
+  --custom-role-only true \
+  --name "$CALLBACK_READER_ROLE_NAME" \
+  --query "[0].name" -o tsv 2>/dev/null || true)
+
 for rg in "$WORKLOAD_RG" "$BOOTSTRAP_RG"; do
   if az group show -n "$rg" >/dev/null 2>&1; then
     echo "[teardown] Deleting Resource Group '${rg}'..."
@@ -67,10 +78,30 @@ for rg in "$WORKLOAD_RG" "$BOOTSTRAP_RG"; do
   fi
 done
 
+if [[ -n "$CUSTOM_ROLE_ID" ]]; then
+  echo "[teardown] Deleting custom RBAC role '${CALLBACK_READER_ROLE_NAME}' (${CUSTOM_ROLE_ID})..."
+  attempt=1
+  max_attempts=6
+  until az role definition delete --name "$CUSTOM_ROLE_ID" --custom-role-only true >/dev/null 2>&1; do
+    if (( attempt >= max_attempts )); then
+      echo "[teardown] WARNING: Could not delete custom role '${CALLBACK_READER_ROLE_NAME}' immediately (RBAC propagation may still be clearing)." >&2
+      break
+    fi
+    sleep 5
+    ((attempt++))
+  done
+fi
+
 echo "[teardown] Bootstrap and workload Resource Groups removed."
 if [[ -n "$KEY_VAULTS" ]]; then
   echo "[teardown] Note: Deleted Key Vault(s) enter 7-day soft-delete retention."
   for kv in $KEY_VAULTS; do
     echo "           Optional immediate purge: az keyvault purge --name ${kv}"
+  done
+fi
+if [[ -n "$LOG_WORKSPACES" ]]; then
+  echo "[teardown] Note: Any Log Analytics Workspace(s) deleted with '${WORKLOAD_RG}' enter 14-day soft-delete retention."
+  for law in $LOG_WORKSPACES; do
+    echo "           Optional immediate purge (if re-creating same name): az monitor log-analytics workspace delete --resource-group ${WORKLOAD_RG} --workspace-name ${law} --force true --yes"
   done
 fi

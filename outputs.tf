@@ -37,3 +37,28 @@ output "db_name" {
   description = "Name of the initial PostgreSQL application database"
   value       = module.database.db_name
 }
+
+output "log_analytics_workspace_name" {
+  description = "Name of the central Log Analytics Workspace"
+  value       = module.observability.log_analytics_workspace_name
+}
+
+output "application_insights_name" {
+  description = "Name of the Workspace-based Application Insights component"
+  value       = module.observability.application_insights_name
+}
+
+output "logic_app_name" {
+  description = "Name of the Consumption Logic App incident router"
+  value       = module.observability.logic_app_name
+}
+
+output "workbook_name" {
+  description = "Display name of the Azure Monitor Golden Signals Workbook"
+  value       = module.observability.workbook_name
+}
+
+output "action_group_names" {
+  description = "Severity-tiered Azure Monitor Action Group names"
+  value       = module.observability.action_group_names
+}

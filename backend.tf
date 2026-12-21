@@ -3,7 +3,7 @@
 # CI/CD) so no bootstrap names are hardcoded in this public repository (ADR-004).
 terraform {
   backend "azurerm" {
-    key              = "two-tier-vnet.tfstate"
+    key              = "azure-observability.tfstate"
     use_azuread_auth = true
   }
 }

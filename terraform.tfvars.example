@@ -4,7 +4,7 @@
 # Optional: leave commented out if using `export ARM_SUBSCRIPTION_ID="..."` or `az account set`
 # subscription_id = "00000000-0000-0000-0000-000000000000"
 
-project_name = "twotier"
+project_name = "obs"
 environment  = "dev"
 location     = "southafricanorth"
 
@@ -20,8 +20,11 @@ admin_username = "azureadmin"
 ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleReplaceWithYourPublicKey your-email@example.com"
 
 db_admin_username = "psqladmin"
-# Azure Key Vault Resource ID printed by bootstrap/setup.sh
-key_vault_id              = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/tfcicd-bootstrap-rg/providers/Microsoft.KeyVault/vaults/kv-tfcicd-xxxxxx"
+# Printed by bootstrap/setup.sh
+key_vault_id              = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/obs-bootstrap-rg/providers/Microsoft.KeyVault/vaults/kv-obs-xxxxxx"
+key_vault_uri             = "https://kv-obs-xxxxxx.vault.azure.net/"
+router_uami_id            = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/obs-bootstrap-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/uami-obs-router"
+operator_alert_email      = "ops-alerts@example.com"
 db_admin_password_version = 1
 
 db_sku_name   = "GP_Standard_D2s_v3"
@@ -31,5 +34,5 @@ db_name       = "appdb"
 
 tags = {
   managed_by = "terraform"
-  project    = "azure-terraform-cicd"
+  project    = "azure-observability"
 }

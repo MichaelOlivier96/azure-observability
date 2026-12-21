@@ -34,7 +34,20 @@ resource "azurerm_postgresql_flexible_server" "this" {
 
   lifecycle {
     ignore_changes = [zone]
+
+    postcondition {
+      condition     = !self.public_network_access_enabled
+      error_message = "PostgreSQL Flexible Server must remain private (public_network_access_enabled = false)."
+    }
   }
+}
+
+resource "azurerm_postgresql_flexible_server_configuration" "this" {
+  for_each = var.server_parameters
+
+  name      = each.key
+  server_id = azurerm_postgresql_flexible_server.this.id
+  value     = each.value
 }
 
 resource "azurerm_postgresql_flexible_server_database" "this" {

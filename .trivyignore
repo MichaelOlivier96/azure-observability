@@ -8,15 +8,13 @@
 # TLS behind Azure Application Gateway or Azure Front Door instead of direct VM HTTP.
 AVD-AZU-0047
 
-# modules/database/main.tf: PostgreSQL server parameter logging and connection throttling
-# configurations are intentionally omitted from the Project #1 baseline and deferred to
-# Project #3 (Observability & Incident Routing).
-AVD-AZU-0019
-AVD-AZU-0021
-AVD-AZU-0024
-
 # modules/database/main.tf: Azure Database for PostgreSQL 16 Flexible Server enforces TLS 1.2+
 # (require_secure_transport = on) by default on Azure and sits inside an isolated private
 # delegated subnet (public_network_access_enabled = false); Trivy flags the absence of an
 # explicit azurerm_postgresql_flexible_server_configuration override resource.
 AVD-AZU-0026
+
+# modules/database/main.tf: PostgreSQL 16 Flexible Server enables connection throttling via
+# "connection_throttle.enable" = "on" (variables.tf -> azurerm_postgresql_flexible_server_configuration).
+# Trivy v0.70.0 still checks the legacy Single Server parameter name (connection_throttling).
+AVD-AZU-0021

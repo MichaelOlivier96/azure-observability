@@ -33,6 +33,10 @@ resource "azurerm_linux_virtual_machine" "web" {
   ]
   tags = var.tags
 
+  identity {
+    type = "SystemAssigned"
+  }
+
   admin_ssh_key {
     username   = var.admin_username
     public_key = var.ssh_public_key
@@ -55,11 +59,69 @@ resource "azurerm_linux_virtual_machine" "web" {
     set -euo pipefail
     apt-get update -y
     apt-get install -y nginx postgresql-client netcat-openbsd
+
     cat <<HTML > /var/www/html/index.html
     <h1>Two-Tier Web Server</h1>
     <p>DB Target: ${var.db_fqdn}:${var.db_port}</p>
     HTML
+
+    cat <<'NGINX' > /etc/nginx/conf.d/json_logging.conf
+    log_format json_access escape=json '{"time":"$time_iso8601","remote_addr":"$remote_addr","method":"$request_method","uri":"$uri","status":$status,"request_time":$request_time,"bytes_sent":$bytes_sent}';
+    NGINX
+
+    cat <<'NGINX' > /etc/nginx/sites-available/default
+    server {
+        listen 80 default_server;
+        listen [::]:80 default_server;
+
+        root /var/www/html;
+        index index.html;
+        server_name _;
+
+        access_log /var/log/nginx-json/access.log json_access;
+
+        location / {
+            try_files $uri $uri/ =404;
+        }
+
+        location = /healthz {
+            default_type application/json;
+            return 200 '{"status":"healthy"}\n';
+        }
+
+        location = /simulate-500 {
+            default_type application/json;
+            return 500 '{"status":"simulated_error"}\n';
+        }
+    }
+    NGINX
+
+    mkdir -p /var/log/nginx-json
+    chown www-data:adm /var/log/nginx-json
+    chmod 0755 /var/log/nginx-json
+    touch /var/log/nginx-json/access.log
+    chown www-data:adm /var/log/nginx-json/access.log
+    chmod 0644 /var/log/nginx-json/access.log
+
+    cat <<'LOGROTATE' > /etc/logrotate.d/nginx-json
+    /var/log/nginx-json/access.log {
+        daily
+        missingok
+        rotate 7
+        compress
+        delaycompress
+        notifempty
+        create 0644 www-data adm
+        sharedscripts
+        postrotate
+            invoke-rc.d nginx rotate >/dev/null 2>&1 || true
+        endscript
+    }
+    LOGROTATE
+
+    nginx -t
     systemctl enable --now nginx
+    systemctl reload nginx
   EOF
   )
 }

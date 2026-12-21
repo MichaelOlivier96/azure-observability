@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       confirm:
-        description: 'Type "destroy" to confirm tearing down all managed workload resources in twotier-dev-rg'
+        description: 'Type "destroy" to confirm tearing down all managed workload resources in obs-dev-rg'
         required: true
         type: string
 
@@ -74,5 +74,8 @@ jobs:
           ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           TF_VAR_key_vault_id: ${{ secrets.TF_KEY_VAULT_ID }}
+          TF_VAR_key_vault_uri: ${{ secrets.TF_KEY_VAULT_URI }}
+          TF_VAR_router_uami_id: ${{ secrets.TF_ROUTER_UAMI_ID }}
+          TF_VAR_operator_alert_email: ${{ secrets.OPERATOR_ALERT_EMAIL }}
           TF_VAR_ssh_public_key: ${{ vars.SSH_PUBLIC_KEY }}
         run: terraform destroy -auto-approve -no-color -lock-timeout=5m
