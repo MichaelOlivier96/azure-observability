@@ -48,6 +48,12 @@ jobs:
           terraform init -backend=false -input=false
           terraform validate -no-color
 
+      - name: Terraform Test
+        id: test
+        if: steps.validate.outcome == 'success'
+        continue-on-error: true
+        run: terraform test -no-color
+
       - name: Setup TFLint
         uses: terraform-linters/setup-tflint@v6
         with:
@@ -82,6 +88,7 @@ jobs:
         if: >-
           steps.fmt.outcome == 'success' &&
           steps.validate.outcome == 'success' &&
+          steps.test.outcome == 'success' &&
           steps.tflint.outcome == 'success' &&
           steps.trivy.outcome == 'success' &&
           steps.checkov.outcome == 'success' &&
@@ -96,6 +103,7 @@ jobs:
         if: >-
           steps.fmt.outcome == 'success' &&
           steps.validate.outcome == 'success' &&
+          steps.test.outcome == 'success' &&
           steps.tflint.outcome == 'success' &&
           steps.trivy.outcome == 'success' &&
           steps.checkov.outcome == 'success' &&
@@ -119,6 +127,7 @@ jobs:
         if: >-
           steps.fmt.outcome == 'success' &&
           steps.validate.outcome == 'success' &&
+          steps.test.outcome == 'success' &&
           steps.tflint.outcome == 'success' &&
           steps.trivy.outcome == 'success' &&
           steps.checkov.outcome == 'success' &&
@@ -130,6 +139,9 @@ jobs:
           ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           TF_VAR_key_vault_id: ${{ secrets.TF_KEY_VAULT_ID }}
+          TF_VAR_key_vault_uri: ${{ secrets.TF_KEY_VAULT_URI }}
+          TF_VAR_router_uami_id: ${{ secrets.TF_ROUTER_UAMI_ID }}
+          TF_VAR_operator_alert_email: ${{ secrets.OPERATOR_ALERT_EMAIL }}
           TF_VAR_ssh_public_key: ${{ vars.SSH_PUBLIC_KEY }}
         run: |
           set -o pipefail
@@ -144,6 +156,7 @@ jobs:
         env:
           FMT_OUTCOME: ${{ steps.fmt.outcome }}
           VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
           TFLINT_OUTCOME: ${{ steps.tflint.outcome }}
           TRIVY_OUTCOME: ${{ steps.trivy.outcome }}
           CHECKOV_OUTCOME: ${{ steps.checkov.outcome }}
@@ -162,6 +175,7 @@ jobs:
 
             const fmt = process.env.FMT_OUTCOME;
             const validate = process.env.VALIDATE_OUTCOME;
+            const test = process.env.TEST_OUTCOME;
             const tflint = process.env.TFLINT_OUTCOME;
             const trivy = process.env.TRIVY_OUTCOME;
             const checkov = process.env.CHECKOV_OUTCOME;
@@ -197,6 +211,7 @@ jobs:
               '| :--- | :--- |',
               `| Terraform Format (\`fmt\`) | ${badge(fmt)} |`,
               `| Terraform Validate (\`validate\`) | ${badge(validate)} |`,
+              `| Terraform Test (\`test\`) | ${badge(test)} |`,
               `| TFLint | ${badge(tflint)} |`,
               `| Trivy IaC Scan | ${badge(trivy)} |`,
               `| Checkov IaC Scan | ${badge(checkov)} |`,
@@ -236,6 +251,7 @@ jobs:
         env:
           FMT_OUTCOME: ${{ steps.fmt.outcome }}
           VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
           TFLINT_OUTCOME: ${{ steps.tflint.outcome }}
           TRIVY_OUTCOME: ${{ steps.trivy.outcome }}
           CHECKOV_OUTCOME: ${{ steps.checkov.outcome }}
@@ -245,6 +261,7 @@ jobs:
           for gate in \
             "fmt:${FMT_OUTCOME}" \
             "validate:${VALIDATE_OUTCOME}" \
+            "test:${TEST_OUTCOME}" \
             "tflint:${TFLINT_OUTCOME}" \
             "trivy:${TRIVY_OUTCOME}" \
             "checkov:${CHECKOV_OUTCOME}"; do
@@ -313,5 +330,8 @@ jobs:
           ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           TF_VAR_key_vault_id: ${{ secrets.TF_KEY_VAULT_ID }}
+          TF_VAR_key_vault_uri: ${{ secrets.TF_KEY_VAULT_URI }}
+          TF_VAR_router_uami_id: ${{ secrets.TF_ROUTER_UAMI_ID }}
+          TF_VAR_operator_alert_email: ${{ secrets.OPERATOR_ALERT_EMAIL }}
           TF_VAR_ssh_public_key: ${{ vars.SSH_PUBLIC_KEY }}
         run: terraform apply -auto-approve -no-color -lock-timeout=5m

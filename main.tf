@@ -104,3 +104,16 @@ module "observability" {
   activity_log_alerts        = var.activity_log_alerts
   tags                       = local.common_tags
 }
+
+# Non-blocking continuous verification check (Terraform Associate 004).
+# Emits a warning if /healthz stops returning HTTP 200 without failing state operations.
+check "web_healthz" {
+  data "http" "healthz" {
+    url = "http://${module.web.web_public_ip}/healthz"
+  }
+
+  assert {
+    condition     = data.http.healthz.status_code == 200
+    error_message = "Expected HTTP 200 from http://${module.web.web_public_ip}/healthz, got ${data.http.healthz.status_code}."
+  }
+}

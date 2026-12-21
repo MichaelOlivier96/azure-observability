@@ -2,7 +2,7 @@ name: Terraform Drift Detection
 
 on:
   schedule:
-    # Run daily at 06:00 UTC; disable before final stack teardown (ADR-007).
+    # Run daily at 06:00 UTC; disable before final stack teardown (ADR-008).
     - cron: "0 6 * * *"
   workflow_dispatch: {}
 
@@ -62,6 +62,9 @@ jobs:
           ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           TF_VAR_key_vault_id: ${{ secrets.TF_KEY_VAULT_ID }}
+          TF_VAR_key_vault_uri: ${{ secrets.TF_KEY_VAULT_URI }}
+          TF_VAR_router_uami_id: ${{ secrets.TF_ROUTER_UAMI_ID }}
+          TF_VAR_operator_alert_email: ${{ secrets.OPERATOR_ALERT_EMAIL }}
           TF_VAR_ssh_public_key: ${{ vars.SSH_PUBLIC_KEY }}
         run: |
           set +e

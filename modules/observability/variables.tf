@@ -61,11 +61,21 @@ variable "db_nsg_id" {
 variable "router_uami_id" {
   type        = string
   description = "ARM Resource ID of the pre-created uami-obs-router User-Assigned Managed Identity"
+
+  validation {
+    condition     = can(regex("^/subscriptions/[^/]+/resource[Gg]roups/[^/]+/providers/Microsoft\\.ManagedIdentity/userAssignedIdentities/[^/]+$", var.router_uami_id))
+    error_message = "router_uami_id must be a valid Azure User-Assigned Managed Identity ARM resource ID."
+  }
 }
 
 variable "key_vault_uri" {
   type        = string
   description = "Base URI of the bootstrap Key Vault storing runtime routing secrets"
+
+  validation {
+    condition     = can(regex("^https://[a-zA-Z0-9-]+\\.vault\\.azure\\.net/?$", var.key_vault_uri))
+    error_message = "key_vault_uri must be a valid Azure Key Vault HTTPS URI (e.g., https://kv-obs-xxxx.vault.azure.net/)."
+  }
 }
 
 variable "github_pat_secret_name" {
