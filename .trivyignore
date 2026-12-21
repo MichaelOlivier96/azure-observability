@@ -13,3 +13,8 @@ AVD-AZU-0047
 # delegated subnet (public_network_access_enabled = false); Trivy flags the absence of an
 # explicit azurerm_postgresql_flexible_server_configuration override resource.
 AVD-AZU-0026
+
+# modules/database/main.tf: PostgreSQL 16 Flexible Server enables connection throttling via
+# "connection_throttle.enable" = "on" (variables.tf -> azurerm_postgresql_flexible_server_configuration).
+# Trivy v0.70.0 still checks the legacy Single Server parameter name (connection_throttling).
+AVD-AZU-0021
