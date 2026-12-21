@@ -1,8 +1,11 @@
-# Architecture & Design Decisions — Azure Terraform CI/CD & DevSecOps
+# Architecture & Design Decisions — Azure Observability & SRE Incident Routing
 
-This document records the CI/CD, identity, remote-state, secret-management, and DevSecOps Architectural Decision Records (ADRs) for **`MichaelOlivier96/azure-terraform-cicd`**.
+This document records the observability, alerting, identity-separation, cost-control, and live engineering Architectural Decision Records (ADRs 001–008) for **`MichaelOlivier96/azure-observability`** (**54 Terraform-managed resources** in pre-created `obs-dev-rg`).
 
-> **Baseline Infrastructure Architecture:** The underlying two-tier Azure topology (Virtual Network `10.10.0.0/16`, public Ubuntu 24.04 Nginx Web VM with SSH port `22` closed, NSG micro-segmentation, and private delegated PostgreSQL 16 Flexible Server with Private DNS) is inherited from **[MichaelOlivier96/azure-two-tier-vnet](https://github.com/MichaelOlivier96/azure-two-tier-vnet)**, where network and database ADRs live.
+> **Portfolio Lineage:**
+> - **Project #1 — Baseline Two-Tier Infrastructure:** **[MichaelOlivier96/azure-two-tier-vnet](https://github.com/MichaelOlivier96/azure-two-tier-vnet)** (VNet `10.10.0.0/16`, SSH-closed Ubuntu 24.04 Nginx VM, NSG micro-segmentation, private delegated PostgreSQL 16 Flexible Server + Private DNS).
+> - **Project #2 — Keyless Terraform CI/CD & DevSecOps:** **[MichaelOlivier96/azure-terraform-cicd](https://github.com/MichaelOlivier96/azure-terraform-cicd)** (GitHub OIDC with immutable subject claims, Entra-only remote state, ephemeral write-only Key Vault DB auth, dual IaC scanners, drift detection, gated two-stage teardown).
+> - **Project #3 — Observability & SRE Incident Routing (this repo):** Seeded cleanly from Project #2 (`f203f22`) so the full observability & incident-routing diff is auditable commit-by-commit.
 
 ---
 
@@ -10,125 +13,141 @@ This document records the CI/CD, identity, remote-state, secret-management, and 
 
 ```mermaid
 flowchart TD
-    subgraph GitHub["GitHub: MichaelOlivier96/azure-terraform-cicd (Public)"]
-        PR["Pull Request Event<br/>(fmt, validate, tflint, trivy, checkov, plan)"]
-        Main["Merge to main<br/>(environment: production gate)"]
-        Drift["Drift Detection<br/>(cron / workflow_dispatch)"]
-        Destroy["Manual Teardown<br/>(workflow_dispatch + confirm + production gate)"]
+    subgraph Workload["Workload Tier (obs-dev-rg)"]
+        WebVM["Web VM (Standard_B2as_v2)<br/>SystemAssigned MI + AMA + Nginx<br/>/ , /healthz (200), /simulate-500 (500)<br/>/var/log/nginx-json/access.log"]
+        Postgres["PostgreSQL 16 Flexible Server<br/>(GP_Standard_D2s_v3, Private Subnet)<br/>log_checkpoints, log_connections,<br/>log_disconnections, connection_throttle.enable,<br/>log_min_duration_statement=1000ms"]
+        Net["Web NSG + DB NSG + Public IP"]
     end
 
-    subgraph OIDC["GitHub OIDC Token Exchange (Immutable Subject Claims)"]
-        PlanJWT["sub: repo:owner@id/repo@id:pull_request or ref:refs/heads/main"]
-        ApplyJWT["sub: repo:owner@id/repo@id:environment:production"]
+    subgraph Ingestion["Telemetry Ingestion & Synthetic Probes"]
+        DCE["Data Collection Endpoint (obs-dev-dce)"]
+        DCR["Data Collection Rule (obs-dev-vm-dcr)<br/>Perf (60s) + Syslog (Warning+)<br/>+ log_file + transform_kql (parse_json)"]
+        Diag["4 Diagnostic Settings (for_each + dynamic)<br/>PostgreSQLLogs + AllMetrics + NSG Events"]
+        AppIns["Workspace App Insights (obs-dev-appi)<br/>+ Standard Web Test (/healthz, EMEA probes)"]
     end
 
-    subgraph AzureBootstrap["Bootstrap RG: tfcicd-bootstrap-rg"]
-        PlanUAMI["uami-tfcicd-plan<br/>(RG Reader + Blob Contributor + KV Reader / Secrets User)"]
-        ApplyUAMI["uami-tfcicd-apply<br/>(RG Contributor + Blob Contributor + KV Reader / Secrets User)"]
-        StateSA["Storage Account (tfstate)<br/>Entra-only + Versioning + 7-day Soft Delete"]
-        KV["Azure Key Vault (RBAC)<br/>db-admin-password only"]
+    subgraph Store["Central Observability Store"]
+        LAW["Log Analytics Workspace (obs-dev-law-*)<br/>PerGB2018 | 30d Retention | daily_quota_gb = 0.5<br/>Perf, Syslog, NginxAccess_CL,<br/>AzureDiagnostics, AppAvailabilityResults"]
+        Workbook["Azure Monitor Workbook ($0/mo)<br/>Golden Signals, Availability, VM, Postgres, NSG"]
+        Budget["RG Consumption Budget ($15/mo cap)"]
     end
 
-    subgraph AzureWorkload["Pre-Created Workload RG: twotier-dev-rg (15 Resources)"]
-        VNet["VNet 10.10.0.0/16 + Web & DB NSGs"]
-        WebVM["Public Subnet 10.10.1.0/24<br/>Web VM (Standard_B2as_v2, No SSH)"]
-        Postgres["Private Subnet 10.10.2.0/24<br/>PostgreSQL 16 Flexible Server + Private DNS"]
+    subgraph Routing["Alerting & Serverless Incident Routing"]
+        Alerts["Multi-Signal Alerts (for_each)<br/>Metric + KQL Scheduled Query v2 + Activity Log"]
+        Suppress["Alert Processing Rule<br/>Weekly Maintenance (suppress Sev2/Sev3; Sev1 passes)"]
+        AG["Tiered Action Groups (sev1 / sev2 / sev3)<br/>use_common_alert_schema = true"]
+        LogicApp["Consumption Logic App (obs-dev-incident-router)<br/>uami-obs-router + secureData masking"]
+        KV["Bootstrap Key Vault (obs-bootstrap-rg)<br/>Secret-Scoped RBAC:<br/>db-admin-password | github-incident-pat"]
+        Target["GitHub Issues (labeled + runbook links)<br/>+ Operator Email"]
     end
 
-    PR --> PlanJWT
-    Drift --> PlanJWT
-    Main --> ApplyJWT
-    Destroy --> ApplyJWT
+    WebVM -->|"JSON Access Log"| DCE
+    DCE --> DCR
+    WebVM -->|"Perf + Syslog via AMA"| DCR
+    DCR --> LAW
+    Postgres --> Diag
+    Net --> Diag
+    Diag --> LAW
+    AppIns -->|"External HTTP /healthz"| WebVM
+    AppIns --> LAW
 
-    PlanJWT --> PlanUAMI
-    ApplyJWT --> ApplyUAMI
-
-    PlanUAMI -->|"Read State + Lease Lock"| StateSA
-    PlanUAMI -->|"Terraform Ephemeral Secret Read (OIDC)"| KV
-    PlanUAMI -->|"Read-Only Plan"| AzureWorkload
-
-    ApplyUAMI -->|"Read/Write State + Lease Lock"| StateSA
-    ApplyUAMI -->|"Terraform Ephemeral Secret Read (OIDC)"| KV
-    ApplyUAMI -->|"Apply / Destroy (Write-Only _wo)"| AzureWorkload
+    LAW --> Workbook
+    LAW --> Alerts
+    Alerts --> Suppress
+    Suppress --> AG
+    AG -->|"Email"| Target
+    AG -->|"Common Alert Schema"| LogicApp
+    LogicApp -->|"Managed Identity GET (secureData)"| KV
+    LogicApp -->|"POST Labeled Incident Issue"| Target
 ```
 
 ---
 
-## Architectural Decision Records (ADRs)
+## Architectural Decision Records (ADRs 001–008)
 
-### ADR-001 — Keyless Azure Authentication via GitHub OIDC & Immutable Subject Claims
-- **Decision:** Authenticate GitHub Actions to Azure using OpenID Connect (OIDC) Workload Identity Federation (`azure/login@v2` + `ARM_USE_OIDC=true`) instead of long-lived Service Principal client secrets. Store all non-secret Azure identifiers (`AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_PLAN_CLIENT_ID`, `AZURE_APPLY_CLIENT_ID`, `TF_STATE_*`, `TF_KEY_VAULT_ID`) as **GitHub Secrets** rather than plain variables.
-- **Rationale:**
-  - Eliminates static credentials, manual secret rotation, and secret leakage risk in CI configuration.
-  - Because this repository is public, storing even non-secret Tenant/Subscription/Client/Resource IDs as GitHub Secrets ensures Actions automatically masks them (`***`) in public workflow logs.
-- **Real-World Finding — GitHub Immutable OIDC Subject Claims (`AADSTS700213`):** Newly created GitHub repositories default to `use_immutable_subject: true`, embedding GitHub's immutable numeric owner and repository IDs into the minted JWT `sub` claim (for example, `repo:MichaelOlivier96@238032971/azure-terraform-cicd@1487022256:ref:refs/heads/main`) to prevent repo-jacking or username/repo-rename squatting. [`bootstrap/setup.sh`](bootstrap/setup.sh) queries `/repos/{owner}/{repo}/actions/oidc/customization/sub` dynamically for `sub_claim_prefix` and converges drifted federated credentials in-place via `az identity federated-credential update`.
+### ADR-001 — Azure Monitor Agent (AMA) + DCR vs. Legacy MMA
+- **Decision:** Attach a `SystemAssigned` Managed Identity to `obs-dev-web-vm`, install the `AzureMonitorLinuxAgent` VM extension (`automatic_upgrade_enabled = true`), and route host telemetry through a Data Collection Rule (DCR) instead of the retired MMA/OMS agent.
+- **Rationale:** AMA authenticates to Azure Monitor using Entra ID workload identity tokens instead of shared workspace primary keys. This eliminates static ingestion secrets and ensures `uami-obs-plan` never needs `listSharedKeys` permissions.
 
-### ADR-002 — Dual Managed Identity Split & Public-Repo Fork Safety
-- **Decision:** Separate read-only planning from write-capable deployment using two User-Assigned Managed Identities (UAMIs), and strictly use `on: pull_request` (never `pull_request_target` with PR code checkout):
-  - **`uami-tfcicd-plan`:**
-    - Federated credentials: `...:pull_request` and `...:ref:refs/heads/main`.
-    - RBAC: `Reader` on `twotier-dev-rg`, `Storage Blob Data Contributor` on the `tfstate` blob container scope (required because even `terraform plan` acquires and releases an Azure Blob **lease lock**—a write/lease operation forbidden by `Storage Blob Data Reader`), plus `Key Vault Reader` (resolves `vaultUri` on the ARM control plane) and `Key Vault Secrets User` (reads secret values on the Key Vault data plane) on the bootstrap Key Vault. Zero write permissions on workload infrastructure.
-  - **`uami-tfcicd-apply`:**
-    - Federated credentials: **exclusively** `...:environment:production` (protected by GitHub Environment Required Reviewers). Even a compromised `pull_request` or direct branch trigger cannot exchange a JWT for `uami-tfcicd-apply` because Entra ID cryptographically rejects any non-`environment:production` `sub` claim before issuing an access token.
-    - RBAC: `Contributor` on `twotier-dev-rg`, `Storage Blob Data Contributor` on the `tfstate` container scope, and `Key Vault Reader` + `Key Vault Secrets User` on the bootstrap Key Vault.
-- **Public-Repo Security Invariant:** Standard `pull_request` blocks fork PRs from receiving `id-token: write` tokens or repository secrets. Workflows additionally guard OIDC login and PR commenting with `github.event.pull_request.head.repo.full_name == github.repository`.
+### ADR-002 — Advanced AMA Log Pipeline (`DCE` + `NginxAccess_CL` + `transform_kql`) vs. Syslog-Only Forwarding
+- **Decision:** Configure Nginx to emit structured JSON access logs to `/var/log/nginx-json/access.log` (`0644`), collect them via a Linux Data Collection Endpoint (`DCE`) and DCR `log_file` source, and parse them at ingestion time via `transform_kql` (`parse_json`) into typed columns (`TimeGenerated`, `RemoteAddr`, `Method`, `Uri`, `Status`, `RequestTime`, `BytesSent`, `RawData`) in the custom table `NginxAccess_CL` (`azurerm_log_analytics_workspace_table_custom_log`).
+- **Counterpart Not Chosen — Syslog-Only Forwarding:** Forwarding unstructured Nginx text lines into the `Syslog` table avoids creating a DCE or custom `_CL` table, but forces every Golden Signal latency/error-rate alert and dashboard query to execute expensive query-time regex extraction against raw strings rather than indexing typed numeric `Status` and `RequestTime` columns.
 
-### ADR-003 — Pre-Created Workload Resource Group for True Least-Privilege RBAC
-- **Decision:** [`bootstrap/setup.sh`](bootstrap/setup.sh) pre-creates `twotier-dev-rg`, and [`modules/network/main.tf`](modules/network/main.tf) consumes it via `data "azurerm_resource_group" "this"` (15 Terraform-managed workload resources instead of 16).
-- **Rationale:** An identity granted RBAC only at a Resource Group scope cannot create or delete that Resource Group itself. Pre-creating `twotier-dev-rg` in bootstrap eliminates subscription-level `Contributor` permissions on the CI/CD pipeline, cleanly separating **Landing Zone / governance** from **application workload lifecycle** in line with Microsoft Cloud Adoption Framework (CAF) principles.
+### ADR-003 — Black-Box External Availability (Workspace App Insights + Standard Test) vs. White-Box Host Telemetry Alone
+- **Decision:** Deploy Workspace-based `azurerm_application_insights` (`obs-dev-appi`) plus `azurerm_application_insights_standard_web_test` (`obs-dev-healthz-probe`) probing `http://<web_public_ip>/healthz` every 300s (`retry_enabled = true`, HTTP `200`) from EMEA population tags (`["emea-fr-pra-edge", "emea-nl-ams-azr"]`).
+- **Counterpart Not Chosen — White-Box Host Telemetry Alone:** Relying strictly on VM `Perf`, `Heartbeat`, and `Syslog` leaves a critical blind spot: host metrics stay green even when an NSG misconfiguration, Public IP issue, or Nginx crash makes the web tier completely unreachable from the public internet.
+- **Region Note:** Azure Application Insights has no native synthetic test probe agent inside `southafricanorth`; EMEA nodes provide reliable external black-box coverage.
 
-### ADR-004 — Hardened Entra-Only Azure Blob Remote State & Live Migration
-- **Decision:** Store Terraform state in a dedicated Azure Storage Account (`Standard_LRS`, TLS 1.2 minimum, `allow-blob-public-access false`, `allow-shared-key-access false`, blob versioning + 7-day blob/container soft delete) configured via **Partial Backend Configuration** in [`backend.tf`](backend.tf) (`use_azuread_auth = true`). Pass `ARM_USE_OIDC=true` and `-backend-config` flags from GitHub Secrets in CI/CD, while local operators pass `-backend-config=backend.local.hcl` via `az login`.
-- **Rationale:** Disabling shared-key access (`--allow-shared-key-access false`) enforces pure Entra ID data-plane RBAC (`--auth-mode login` / OIDC) so even a high-privilege control-plane account cannot bypass data-plane controls by calling `listKeys`. Partial backend configuration keeps random bootstrap storage names out of the public repository while guaranteeing `terraform { backend "azurerm" {} }` evaluates before variables.
-- **Live Migration Proof:** Initially applied all 15 resources using local state, verified `"administrator_password": null` in `terraform.tfstate`, and executed `terraform init -migrate-state -backend-config=backend.local.hcl` cleanly into Azure Blob Storage before deleting local `terraform.tfstate*`.
+### ADR-004 — Parameterized Azure Monitor Workbooks (`$0/mo`) vs. Azure Managed Grafana
+- **Decision:** Provision a parameterized Azure Monitor Workbook (`obs-dev-golden-signals-workbook`) loaded via Terraform `templatefile()` from [`modules/observability/workbook.json.tftpl`](modules/observability/workbook.json.tftpl) (`$0/mo`).
+- **Counterpart Not Chosen — Azure Managed Grafana:** Azure Managed Grafana Standard X1 carries a `~$31–$32/mo` base charge plus per-user fees, making it disproportionate for a single-workload portfolio stack. Managed Grafana + Azure Monitor Managed Prometheus remain the preferred choice for multi-cluster/AKS production environments.
 
-### ADR-005 — Zero-State-Secret Database Auth via Ephemeral Secrets & Write-Only Arguments (Option B)
-- **Decision:** Keep non-secret `ssh_public_key` out of Key Vault in a GitHub Repository Variable (`vars.SSH_PUBLIC_KEY`). Store only `db-admin-password` in the RBAC-enabled Key Vault, read it at runtime with `ephemeral "azurerm_key_vault_secret"` (Terraform `>= 1.11`, `azurerm ~> 4.20`), and pass it through an `ephemeral = true` module variable into `azurerm_postgresql_flexible_server.administrator_password_wo` + `administrator_password_wo_version`.
-- **Rationale:** `sensitive = true` alone still writes plaintext secrets into `terraform.tfstate` and plan files. Ephemeral values + write-only (`_wo`) arguments exist strictly in memory during plan/apply and leave `"administrator_password": null` in remote state while still supporting deterministic password rotation by bumping `db_admin_password_version` after updating Key Vault.
+### ADR-005 — Multi-Signal Alerting, Severity Tiering & Weekly Maintenance Suppression
+- **Decision:** Combine three alert signal families driven declaratively via `for_each` maps:
+  - **Metric Alerts** (`azurerm_monitor_metric_alert`): External `/healthz` availability (`Sev 1`), Web VM CPU `> 80%` (`Sev 2`), PostgreSQL CPU `> 80%` & storage `> 80%` (`Sev 2`).
+  - **KQL Scheduled Query v2 Alerts** (`azurerm_monitor_scheduled_query_rules_alert_v2`, `skip_query_validation = true` so empty workspaces deploy cleanly before first ingestion): Missing VM `Heartbeat` (`Sev 1`), Nginx `5xx` spike `>= 3` in `5m` (`Sev 1`), PostgreSQL slow queries `>= 1000ms` / failed password auth (`Sev 2`).
+  - **Activity Log Alerts** (`azurerm_monitor_activity_log_alert`): Real-time out-of-band NSG `securityRules/write` and VM `deallocate/action` in `obs-dev-rg`.
+- Route alerts to severity-tiered Action Groups (`sev1`/`sev2`/`sev3`, `use_common_alert_schema = true`; Logic App webhook attached only to `sev1`/`sev2`). Pair with an `azurerm_monitor_alert_processing_rule_suppression` suppressing `Sev2`/`Sev3` during Sunday `02:00–04:00 UTC` maintenance while allowing `Sev1` to page through.
 
-### ADR-006 — Dual IaC Security Scanners (`trivy` + `checkov`) & Sticky PR Comments
-- **Decision:** Enforce `terraform fmt -check -recursive`, `terraform validate`, `tflint` (`call_module_type = "local"` with `tflint-ruleset-azurerm`), `trivy config .`, and `checkov -d .` as required PR gates before running read-only `terraform plan`, and publish all gate statuses plus collapsible plan output into a single updating sticky PR comment (`<!-- terraform-plan-comment -->`).
-- **Real-World Defense-in-Depth Proof:** During Phase 4 testing on PR #1, opening inbound TCP port `22` to `*` on `azurerm_network_security_group.web` passed Trivy because Trivy maps broad `0.0.0.0/0`/`*` NSG rules under `AVD-AZU-0047` (which was suppressed for the demo HTTP `:80` rule on that NSG)—**while Checkov immediately caught `CKV_AZURE_10` (*"Ensure that SSH access is restricted from the internet"*)** and kept `main` merge-blocked. Running both scanners together caught a gap that a single scanner missed.
+### ADR-006 — Least-Privilege 3-Identity Separation, Secret-Scoped Key Vault RBAC & Serverless Incident Router
+- **Decision:** Route `sev1`/`sev2` Action Group webhooks to a Consumption Logic App (`obs-dev-incident-router`) attached strictly to a dedicated runtime identity (`uami-obs-router`), which reads `github-incident-pat` from Key Vault (`runtimeConfiguration.secureData` masking inputs/outputs) and opens labeled GitHub Issues with embedded links to [`docs/runbooks/*.md`](docs/runbooks/).
+- **Identity Matrix (Zero Cross-Plane Privilege Creep):**
 
-### ADR-007 — Full Lifecycle Governance & Two-Stage Teardown
-- **Decision:** Govern day-2 operations across three workflows sharing `concurrency: { group: terraform-prod, cancel-in-progress: false }` alongside reproducible bootstrap scripts:
-  1. [`.github/workflows/terraform.yml`](.github/workflows/terraform.yml): PR checks + single sticky PR comment; post-merge `apply` gated by `environment: production`.
-  2. [`.github/workflows/drift-detection.yml`](.github/workflows/drift-detection.yml): Daily `cron` + `workflow_dispatch` running `terraform plan -detailed-exitcode` (`PIPESTATUS[0]` preserved with `terraform_wrapper: false`) to alert on exit code `2` drift. Disabled before final teardown so an intentionally destroyed stack does not trigger daily false positives.
-  3. [`.github/workflows/terraform-destroy.yml`](.github/workflows/terraform-destroy.yml): Manual `workflow_dispatch` requiring explicit `confirm == "destroy"` input + `environment: production` approval to destroy all workload resources in CI/CD while leaving `tfcicd-bootstrap-rg` intact (Stage 1).
-  4. [`bootstrap/setup.sh`](bootstrap/setup.sh) & [`bootstrap/teardown.sh`](bootstrap/teardown.sh): Use a 6-hex random suffix for Storage Account and Key Vault names to avoid Azure Key Vault soft-delete naming collisions on rebuilds. Stage 2 (`teardown.sh`) refuses to delete `twotier-dev-rg` if Stage 1 has not already removed all workload resources.
+| Identity | Trust / Trigger | Permissions & Rationale |
+| :--- | :--- | :--- |
+| **`uami-obs-plan`** | GitHub OIDC (`pull_request`, `ref:refs/heads/main`) | `Reader` on `obs-dev-rg`, `Storage Blob Data Contributor` on `tfstate` container (lease locks), `Key Vault Reader` on vault, `Key Vault Secrets User` scoped **strictly** to `.../secrets/db-admin-password`, and custom role **`Obs Logic App Callback Reader`** (`Microsoft.Logic/workflows/triggers/listCallbackUrl/action` on `obs-dev-rg` so `terraform plan` and `drift-detection.yml` can refresh `alert_webhook.callback_url` without `Contributor`). |
+| **`uami-obs-apply`** | GitHub OIDC (`environment:production` **only**) | `Contributor` on `obs-dev-rg`, `Storage Blob Data Contributor` on `tfstate` container, `Key Vault Reader` on vault, `Key Vault Secrets User` scoped **strictly** to `.../secrets/db-admin-password`, and **`Managed Identity Operator`** scoped **strictly** to `uami-obs-router` (allows Terraform to bind `uami-obs-router` to the Logic App without `Owner` or `User Access Administrator`). **Never attached to the Logic App itself.** |
+| **`uami-obs-router`** | **Zero OIDC trust** (runtime Logic App MI only) | `Key Vault Secrets User` scoped **strictly** to `.../secrets/github-incident-pat` (cannot list vault secrets, read `db-admin-password`, or touch workload infrastructure). |
 
-### ADR-008 — CI/CD Platform Selection: GitHub Actions vs. Azure DevOps
-- **Decision:** Use **GitHub Actions** instead of Azure DevOps Pipelines.
-- **Trade-Offs Evaluated:**
-  - **Portfolio Visibility & Cohesion:** Code, PR checks, Rulesets, Environment approvals, and live run history reside natively on GitHub with free public-repo runner minutes and free Environment reviewers.
-  - **OIDC Transparency:** Explicitly configuring `uami-tfcicd-plan`/`apply` federated credentials with `azure/login@v2` demonstrates raw Entra ID / JWT `sub`-claim trust mechanics transferable across GitHub Actions, Azure DevOps, GitLab CI, and AKS Workload Identity.
-  - **When Azure DevOps Wins:** Microsoft-centric enterprises requiring private Azure Repos, Azure Boards compliance traceability, multi-stage ServiceNow change gates, or strict single-vendor Entra ID consolidation.
+- **Why `uami-obs-apply` Must Never Run the Logic App:** Attaching a deployment-plane identity (holding RG `Contributor`, `tfstate` write access, and `production` trust) to an HTTP-triggered runtime workflow violates separation of duties and drastically expands blast radius.
+
+### ADR-007 — NSG Diagnostic Settings vs. VNet Flow Logs & Traffic Analytics
+- **Decision:** Attach `azurerm_monitor_diagnostic_setting` (`NetworkSecurityGroupEvent` + `NetworkSecurityGroupRuleCounter`) via `for_each` + `dynamic` v4 blocks across `obs-dev-web-nsg` and `obs-dev-db-nsg` (alongside PostgreSQL `PostgreSQLLogs` + `AllMetrics` and Web Public IP `AllMetrics`).
+- **Counterpart Not Chosen — Flow Logs + Traffic Analytics:** NSG Flow Logs are on the retirement path, and VNet Flow Logs + Traffic Analytics require Network Watcher enablement, a dedicated flow Storage Account, and extra processing fees unnecessary for a single-VNet lab.
+
+### ADR-008 — Live-Lab Cost Guardrails & Soft-Delete Teardown Hygiene
+- **Decision:** Enforce Log Analytics `daily_quota_gb = 0.5` (guarded by variable `validation` + resource `precondition`), `retention_in_days = 30` (within Azure's 5 GB/mo free grant), a randomized 6-hex workspace suffix (`obs-dev-law-<suffix>` to avoid 14-day soft-delete naming collisions on rebuilds), and an `$15/mo` RG Consumption Budget (`azurerm_consumption_budget_resource_group`, alerting at 50%/80% actual & 100% forecasted; `lifecycle { ignore_changes = [time_period] }`).
+- **Scope Note:** These guardrails are intentionally scoped to live-lab spend protection and clean two-stage `$0/mo` teardown discipline; broader enterprise FinOps practices are documented under **What I Would Do Differently in Production**.
 
 ---
 
 ## Security & Scanner Trade-Off Matrix
 
-Only verified, intentional baseline Project #1 lab trade-offs are suppressed with inline rationale; critical misconfigurations remain **strictly hard-blocked**.
+Only verified, intentional lab trade-offs or confirmed scanner false positives are suppressed with inline rationale; critical misconfigurations remain **strictly hard-blocked**.
 
 | Scanner | Rule ID | Target | Disposition | Engineering Rationale |
 | :--- | :--- | :--- | :--- | :--- |
+| Trivy | `AVD-AZU-0019`, `AVD-AZU-0024` | `modules/database/main.tf` | **Resolved & Removed** | Enabling `log_checkpoints = "on"` and `log_connections = "on"` in `var.db_server_parameters` permanently cleared both findings from `.trivyignore`. |
+| Trivy | `AVD-AZU-0021` | `modules/database/main.tf` | Suppressed in [`.trivyignore`](.trivyignore) | **Verified false positive (Trivy `v0.70.0`):** PostgreSQL 16 Flexible Server enables connection throttling via `"connection_throttle.enable" = "on"` (set in [`variables.tf`](variables.tf)), while Trivy still checks the legacy Single Server parameter name (`connection_throttling`). |
 | Trivy | `AVD-AZU-0047` | `modules/network/main.tf` | Suppressed in [`.trivyignore`](.trivyignore) | Demo Nginx VM intentionally exposes HTTP `:80` (`Allow-HTTP-Inbound`); production places ingress behind Application Gateway / Front Door with TLS termination. |
-| Trivy | `AVD-AZU-0019`, `0021`, `0024` | `modules/database/main.tf` | Suppressed in [`.trivyignore`](.trivyignore) | PostgreSQL connection/checkpoint/throttling server logging parameters deferred to Project #3 (Observability & Incident Routing). |
-| Trivy | `AVD-AZU-0026` | `modules/database/main.tf` | Suppressed in [`.trivyignore`](.trivyignore) | Azure PostgreSQL 16 Flexible Server enforces TLS 1.2+ (`require_secure_transport = on`) by default and sits in a private delegated subnet (`public_network_access_enabled = false`); Trivy flags the absence of an explicit configuration override block. |
-| Checkov | `CKV_AZURE_136` | `modules/database/main.tf` | Suppressed in [`.checkov.yaml`](.checkov.yaml) | `geo_redundant_backup_enabled = false` is an intentional single-region lab cost trade-off. |
-| Checkov | `CKV_AZURE_160` | `modules/network/main.tf` | Suppressed in [`.checkov.yaml`](.checkov.yaml) | Public HTTP `:80` access (`Allow-HTTP-Inbound`) for the demo Nginx web tier. |
-| Checkov | `CKV_AZURE_50` | `modules/web/main.tf` | Suppressed in [`.checkov.yaml`](.checkov.yaml) | `allow_extension_operations` remains enabled so operators can use `az vm run-command invoke` while public SSH port `22` is completely closed. |
-| Checkov | `CKV2_AZURE_57` | `modules/database/main.tf` | Suppressed in [`.checkov.yaml`](.checkov.yaml) | PostgreSQL Flexible Server uses **Delegated Subnet VNet Integration + Private DNS Zone**, which is mutually exclusive with Azure Private Endpoints on the same server. |
-| Checkov | `CKV_AZURE_119` | `modules/web/main.tf` | Suppressed in [`.checkov.yaml`](.checkov.yaml) | Direct Public IP attached to the Web VM NIC instead of a production Application Gateway / Load Balancer. |
+| Trivy | `AVD-AZU-0026` | `modules/database/main.tf` | Suppressed in [`.trivyignore`](.trivyignore) | PostgreSQL 16 Flexible Server enforces TLS 1.2+ (`require_secure_transport = on`) by default inside a private delegated subnet. |
+| Checkov | `CKV_AZURE_136`, `160`, `50`, `119`, `CKV2_AZURE_57` | `database`, `network`, `web` | Suppressed in [`.checkov.yaml`](.checkov.yaml) | Inherited Project #1/#2 lab trade-offs (single-region backup, public demo `:80`, `run-command` with SSH `:22` closed, delegated subnet vs. Private Endpoint exclusivity, direct Public IP). Zero new Checkov suppressions required for `modules/observability` (`54 passed, 0 failed`). |
 | **Hard-Blocked** | `CKV_AZURE_10` / `CKV_AZURE_9` / `CKV_AZURE_179` / `AVD-AZU-0050` / `AVD-AZU-0022` | All modules | **Enforced (Never Suppressed)** | Any PR opening public SSH (`22`), RDP (`3389`), or public database access fails CI immediately and blocks merge into `main`. |
+
+---
+
+## Real-World Engineering Findings (Verified Live)
+
+1. **DCR `transform_kql` Restricted KQL Engine:** Azure ARM only returned a generic `400 Bad Request: InvalidPayload`, so querying `az monitor activity-log list` extracted the exact inner `InvalidTransformQuery` diagnostics:
+   - `time` is a reserved KQL keyword — switched JSON field access from `d.time` to bracket notation (`d["time"]`, etc.) in PR #5.
+   - `coalesce()` is unsupported in Azure Monitor's ingestion-time KQL runtime (`SemanticError:0x00000009`) — replaced with `iff(isnotnull(todatetime(d["time"])), todatetime(d["time"]), TimeGenerated)` in PR #6.
+2. **`azurerm` v4 Strict `resourceGroups` Case Sensitivity:** `az identity show` returned lowercase `/resourcegroups/` in `uami-obs-router`'s ARM ID, which `azurerm` v4 rejected during `terraform plan`. Fixed in `TF_ROUTER_UAMI_ID`, normalized in [`bootstrap/setup.sh`](bootstrap/setup.sh), and tightened the validation regex in both `variables.tf` files to enforce camelCase `resourceGroups`.
+3. **Workbook `source_id` Lowercase Requirement:** `azurerm_application_insights_workbook.source_id` rejects uppercase letters; wrapped in `lower(azurerm_log_analytics_workspace.this.id)`.
+4. **Terraform `v1.15.9` `mock_provider` + `ephemeral` Boundary:** Terraform's `mock_provider` framework does not yet mock `ephemeral` resource blocks (`Error: No ephemeral resource types in mock providers`). Offline `$0.00` unit tests in [`tests/observability.tftest.hcl`](tests/observability.tftest.hcl) therefore target all 4 child modules directly while live PR `terraform plan` exercises root `ephemeral "azurerm_key_vault_secret"` and `check "web_healthz"`.
+5. **Ubuntu 24.04 `logrotate` Duplicate-Glob Avoidance:** Writing JSON access logs to `/var/log/nginx-json/access.log` (dedicated `0755` dir, `0644` file) avoids colliding with Ubuntu's stock `/etc/logrotate.d/nginx` (`/var/log/nginx/*.log`, `create 0640`) so `azuremonitoragent` can always tail logs.
+6. **GitHub Actions `tflint --init` Rate-Limit Hardening:** Passing `GITHUB_TOKEN: ${{ github.token }}` in [`.github/workflows/terraform.yml`](.github/workflows/terraform.yml) avoids unauthenticated `60 req/hr` shared-runner IP `403` errors when downloading `tflint-ruleset-azurerm`.
+7. **Activity Log Alert Severity in Common Alert Schema:** `azurerm_monitor_activity_log_alert` emits `Sev4` (Informational) in the Common Alert Schema payload by default regardless of the attached Action Group tier name (observed live on Issue #8).
 
 ---
 
 ## What I Would Do Differently in Production
 
-1. **Passwordless Microsoft Entra ID Authentication for PostgreSQL (Option C):** Replace Key Vault administrator passwords entirely with `authentication { active_directory_auth_enabled = true, password_auth_enabled = false }`, Managed Identity authentication for the application tier, and Entra group-based DB access.
-2. **Microsoft Entra Privileged Identity Management (PIM):** Replace standing owner/bootstrap privileges on the operator running `bootstrap/setup.sh` with time-boxed, audited Just-In-Time (JIT) PIM role activation.
-3. **Multi-Subscription Azure Landing Zones (CAF Alignment):** Promote separate `dev` → `staging` → `prod` subscriptions/management groups with isolated remote state accounts, Azure Policy-as-Code guardrails (mandatory tag policies, allowed locations/SKUs), and environment-specific approver teams.
-4. **Private Networking for Remote State & Key Vault:** Disable public network access on the remote state Storage Account and Key Vault using Azure Private Endpoints consumed by ephemeral self-hosted or GitHub-hosted private-networked runners.
-5. **Supply-Chain Hardening:** Pin all third-party GitHub Actions (`checkout`, `setup-terraform`, `azure/login`, `trivy-action`, `checkov-action`) to immutable full commit SHAs and upload Trivy/Checkov SARIF outputs natively to the GitHub **Security → Code scanning** tab.
-6. **Artifact-Backed Saved Plans (`terraform plan -out=tfplan`):** On a private enterprise repository, save the reviewed binary plan during PR/merge planning (`terraform plan -out=tfplan`), upload it as a short-lived encrypted artifact, and execute `terraform apply tfplan` so deployment applies the *exact* resource graph approved by reviewers (eliminating TOCTOU drift between review and apply). Intentionally omitted on this public repository so non-ephemeral resource metadata inside `.tfplan` files is never exposed as a downloadable workflow artifact.
+1. **Production Incident-Routing Evolution:**
+   - Mature SRE teams typically connect Azure Monitor Action Groups directly to dedicated incident management platforms such as **PagerDuty, Opsgenie, ServiceNow, or incident.io** for on-call schedules, SMS/phone escalation trees, cross-alert deduplication, and MTTA/MTTR SLA tracking.
+   - Replace the Fine-Grained PAT (which ties automation to an individual user account) with a **GitHub App** issuing automatic 1-hour installation tokens.
+   - Restrict the Consumption Logic App HTTP trigger with `access_control` IP ranges (Azure Monitor Action Group service tag) or OAuth/APIM authentication and schedule periodic SAS key rotation.
+2. **Enterprise FinOps Evolution:**
+   - Enforce mandatory allocation/chargeback tags via **Azure Policy**, evaluate **Log Analytics Commitment Tiers** (100 GB+/day discounts), route verbose access logs to **Basic/Auxiliary** log tiers, apply DCR ingestion-time drop filtering for noisy health-check traffic (`/healthz`), and adopt Azure Advisor right-sizing plus Reservations/Savings Plans.
+3. **Private Telemetry & Identity Hardening:**
+   - Place DCE and Log Analytics behind an **Azure Monitor Private Link Scope (AMPLS)** so telemetry never traverses public endpoints.
+   - Adopt passwordless Microsoft Entra ID authentication for PostgreSQL, Entra PIM Just-In-Time elevation for operators, and SHA-pinned GitHub Actions.
