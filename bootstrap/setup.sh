@@ -325,6 +325,8 @@ PLAN_PRINCIPAL_ID=$(az identity show -g "$BOOTSTRAP_RG" -n "$PLAN_IDENTITY_NAME"
 APPLY_CLIENT_ID=$(az identity show -g "$BOOTSTRAP_RG" -n "$APPLY_IDENTITY_NAME" --query clientId -o tsv)
 APPLY_PRINCIPAL_ID=$(az identity show -g "$BOOTSTRAP_RG" -n "$APPLY_IDENTITY_NAME" --query principalId -o tsv)
 ROUTER_IDENTITY_ID=$(az identity show -g "$BOOTSTRAP_RG" -n "$ROUTER_IDENTITY_NAME" --query id -o tsv)
+# Azure CLI can return lowercase /resourcegroups/, while azurerm v4 strictly requires camelCase /resourceGroups/.
+ROUTER_IDENTITY_ID="${ROUTER_IDENTITY_ID/\/resourcegroups\//\/resourceGroups\/}"
 ROUTER_PRINCIPAL_ID=$(az identity show -g "$BOOTSTRAP_RG" -n "$ROUTER_IDENTITY_NAME" --query principalId -o tsv)
 
 # 6. OIDC Federated Identity Credentials (Plan & Apply ONLY; uami-obs-router has ZERO OIDC trust)

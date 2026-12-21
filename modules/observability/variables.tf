@@ -63,8 +63,8 @@ variable "router_uami_id" {
   description = "ARM Resource ID of the pre-created uami-obs-router User-Assigned Managed Identity"
 
   validation {
-    condition     = can(regex("^/subscriptions/[^/]+/resource[Gg]roups/[^/]+/providers/Microsoft\\.ManagedIdentity/userAssignedIdentities/[^/]+$", var.router_uami_id))
-    error_message = "router_uami_id must be a valid Azure User-Assigned Managed Identity ARM resource ID."
+    condition     = can(regex("^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\\.ManagedIdentity/userAssignedIdentities/[^/]+$", var.router_uami_id))
+    error_message = "router_uami_id must be a valid Azure User-Assigned Managed Identity ARM resource ID with camelCase 'resourceGroups' (required by azurerm v4)."
   }
 }
 
