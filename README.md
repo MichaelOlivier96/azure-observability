@@ -1,32 +1,41 @@
-# Azure Terraform CI/CD & DevSecOps Pipeline
+# Azure Observability & SRE Incident Routing
 
-Auditable, zero-secret GitHub Actions CI/CD governance layer for Azure infrastructure using **keyless OIDC authentication (with immutable subject claims)**, **dual least-privilege Managed Identities**, **Entra-only remote state**, **ephemeral Key Vault secrets**, **automated IaC security gates**, and **scheduled drift detection**.
+Production-style observability, multi-signal alerting, and serverless incident routing platform on Azure — managing **54 Terraform resources** across an SSH-closed two-tier workload, backed by **7 automated CI/CD gates** (including native `terraform test`), **least-privilege 3-identity RBAC**, and verified end-to-end with **4 live chaos drills** and a **`$0/month` two-stage teardown**.
 
-> **Architectural Deep Dive:** See **[ARCHITECTURE.md](ARCHITECTURE.md)** for ADRs 001–008, the scanner trade-off matrix, and production evolution notes.  
-> **Baseline Infrastructure Repo:** The underlying two-tier Azure topology (VNet `10.10.0.0/16`, SSH-closed Ubuntu 24.04 Nginx VM, and private delegated PostgreSQL 16 Flexible Server) is documented in **[MichaelOlivier96/azure-two-tier-vnet](https://github.com/MichaelOlivier96/azure-two-tier-vnet)**.
+> **Architectural Deep Dive:** See **[ARCHITECTURE.md](ARCHITECTURE.md)** for ADRs 001–008, the scanner trade-off matrix, live engineering findings, and production/FinOps evolution notes.  
+> **Portfolio Lineage:** Builds on **[Project #1: `azure-two-tier-vnet`](https://github.com/MichaelOlivier96/azure-two-tier-vnet)** (network & database baseline) and **[Project #2: `azure-terraform-cicd`](https://github.com/MichaelOlivier96/azure-terraform-cicd)** (keyless OIDC CI/CD, remote state, and ephemeral DB auth).
 
 ---
 
 ## Key Engineering Highlights
 
-- **Keyless Azure OIDC (`azure/login@v2`):** Zero Service Principal secrets stored anywhere in GitHub or Azure. Dynamically tracks **GitHub Immutable OIDC Subject Claims** (`repo:owner@id/repo@id:...`) so repo renames or squatting cannot hijack trust (`AADSTS700213`-proofed in `bootstrap/setup.sh`).
-- **Dual Identity Separation of Duties:**
-  - `uami-tfcicd-plan` (`pull_request` & `main` refs): `Reader` on workload RG, `Storage Blob Data Contributor` on state container (for state lease locks), `Key Vault Reader` + `Key Vault Secrets User`.
-  - `uami-tfcicd-apply` (**exclusively** `environment:production`): `Contributor` on workload RG, `Storage Blob Data Contributor` on state container, `Key Vault Reader` + `Key Vault Secrets User`.
-- **Hardened Entra-Only Remote State:** `use_azuread_auth = true` in [`backend.tf`](backend.tf) backed by an Azure Storage Account with `--allow-shared-key-access false`, TLS 1.2 minimum, public access disabled, blob versioning, and 7-day soft delete — proven via a **live local-to-remote migration** of 15 active resources.
-- **Zero-State-Secret Database Passwords:** `ephemeral "azurerm_key_vault_secret"` + write-only `administrator_password_wo` / `administrator_password_wo_version` (Terraform `1.15.9`, `azurerm ~> 4.20`) keeps `terraform.tfstate` completely free of database passwords (`"administrator_password": null`).
-- **Defense-in-Depth PR Gates + Sticky Plan Comment:** Runs `terraform fmt -check -recursive`, `terraform validate`, `tflint` (`azurerm` ruleset), `trivy config`, and `checkov`, posting all results and collapsible `terraform plan` diffs into one updating PR comment (`<!-- terraform-plan-comment -->`).
-- **Full Lifecycle Governance & `$0/month` Teardown:** Shared `terraform-prod` concurrency serialization, `-detailed-exitcode` drift detection, `production`-gated `terraform-destroy.yml` (Stage 1), and guarded `bootstrap/teardown.sh` cleanup (Stage 2).
+- **Advanced AMA Custom Log Pipeline (`NginxAccess_CL`):** Linux Web VM uses a `SystemAssigned` Managed Identity + `AzureMonitorLinuxAgent` (no shared workspace keys) shipping `Perf` (60s), `Syslog` (`Warning+`), and structured JSON Nginx logs (`/var/log/nginx-json/access.log`) through a DCE + DCR ingestion-time `transform_kql` (`parse_json` + `iff`) into typed Log Analytics columns.
+- **Database & Network Diagnostics (`for_each` + `dynamic`):** PostgreSQL 16 Flexible Server exports `PostgreSQLLogs` (`log_checkpoints`, `log_connections`, `log_disconnections`, `connection_throttle.enable`, `log_min_duration_statement = 1000ms`) and `AllMetrics` — permanently clearing Trivy `AVD-AZU-0019` and `AVD-AZU-0024` — alongside NSG event/rule-counter diagnostics and Public IP metrics.
+- **Black-Box External Availability:** Workspace-based Application Insights (`obs-dev-appi`) runs an external Standard Availability Test (`obs-dev-healthz-probe`) every 5 minutes from EMEA nodes (`emea-fr-pra-edge`, `emea-nl-ams-azr`) probing `/healthz`.
+- **Serverless SRE Incident Router (`uami-obs-router`):** Severity-tiered Action Groups (`sev1`/`sev2`/`sev3`) with Common Alert Schema and weekly Sunday `02:00–04:00 UTC` maintenance suppression (`Sev2`/`Sev3` suppressed; `Sev1` pages through) invoke a Consumption Logic App that fetches a single-repo, Issues-only Fine-Grained PAT from Key Vault (`secureData` masked) and **auto-opens & auto-resolves labeled GitHub Issues** with clickable `docs/runbooks/*.md` links.
+- **Least-Privilege 3-Identity Separation:** Strictly separates `uami-obs-plan` (RG `Reader` + custom `Obs Logic App Callback Reader` for `listCallbackUrl/action` + `db-admin-password` only), `uami-obs-apply` (`environment:production`-only RG `Contributor` + `Managed Identity Operator` scoped to `uami-obs-router` + `db-admin-password` only), and `uami-obs-router` (zero OIDC, single-secret `github-incident-pat` read only).
+- **7 Automated PR Gates + Continuous Verification:** Enforces `fmt`, `validate`, `terraform test` (9 offline `mock_provider` unit tests), `tflint` (authenticated via `GITHUB_TOKEN`), `trivy`, `checkov` (`54 passed, 0 failed`), and live `terraform plan` in a single sticky PR comment (`<!-- terraform-plan-comment -->`), plus a non-blocking root `check "web_healthz"` smoke check.
+- **Live-Lab Cost Guardrails (`$0/mo` After Teardown):** `daily_quota_gb = 0.5` (enforced via `validation` + `precondition`), 30-day retention (5 GB/mo free grant), parameterized `$0/mo` Azure Monitor Workbook (`templatefile()`), and a `$15/mo` RG Consumption Budget.
 
 ---
 
-## Workflow Overview
+## CI/CD Workflows & SRE Runbooks
 
+### GitHub Actions Workflows
 | Workflow | Trigger | Identity | Purpose |
 | :--- | :--- | :--- | :--- |
-| [`terraform.yml`](.github/workflows/terraform.yml) | `pull_request` / `push` (`main`) | `uami-tfcicd-plan` → `uami-tfcicd-apply` | Enforces `fmt`, `validate`, `tflint`, `trivy`, `checkov`, posts sticky PR plan comment, and pauses `apply` behind `environment: production` approval. |
-| [`drift-detection.yml`](.github/workflows/drift-detection.yml) | Daily `cron` + `workflow_dispatch` | `uami-tfcicd-plan` | Runs `terraform plan -detailed-exitcode`, failing on exit code `2` with a collapsible drift diff in the Job Summary. |
-| [`terraform-destroy.yml`](.github/workflows/terraform-destroy.yml) | `workflow_dispatch` (`confirm=destroy`) | `uami-tfcicd-apply` | Audited, `production`-gated CI/CD teardown of all 15 managed workload resources in `twotier-dev-rg`. |
+| [`terraform.yml`](.github/workflows/terraform.yml) | `pull_request` / `push` (`main`) | `uami-obs-plan` → `uami-obs-apply` | Runs all 7 gates (`fmt`, `validate`, `test`, `tflint`, `trivy`, `checkov`, `plan`), posts sticky PR comment, and pauses `apply` behind `environment: production` approval. |
+| [`drift-detection.yml`](.github/workflows/drift-detection.yml) | Daily `cron` + `workflow_dispatch` | `uami-obs-plan` | Runs `terraform plan -detailed-exitcode`, failing on exit code `2` with a collapsible drift diff in the Job Summary. |
+| [`terraform-destroy.yml`](.github/workflows/terraform-destroy.yml) | `workflow_dispatch` (`confirm=destroy`) | `uami-obs-apply` | Audited, `production`-gated CI/CD teardown of all 54 managed workload resources in `obs-dev-rg`. |
+
+### Incident Runbooks (`docs/runbooks/`)
+| Runbook | Triggering Alerts | Severity |
+| :--- | :--- | :--- |
+| [`web-availability-down.md`](docs/runbooks/web-availability-down.md) | `obs-dev-alert-web-availability`, `obs-dev-kql-vm-heartbeat-missing`, `obs-dev-act-vm-deallocate` | `Sev 1` / `Sev 2` |
+| [`nginx-5xx-spike.md`](docs/runbooks/nginx-5xx-spike.md) | `obs-dev-kql-nginx-5xx-spike` | `Sev 1` |
+| [`high-vm-cpu.md`](docs/runbooks/high-vm-cpu.md) | `obs-dev-alert-web-high-cpu` | `Sev 2` |
+| [`postgres-slow-queries.md`](docs/runbooks/postgres-slow-queries.md) | `obs-dev-kql-postgres-slow-or-auth-errors`, `obs-dev-alert-postgres-high-cpu`, `obs-dev-alert-postgres-high-storage` | `Sev 2` |
+| [`nsg-clickops-drift.md`](docs/runbooks/nsg-clickops-drift.md) | `obs-dev-act-nsg-rule-write` | `Sev 2` (`Sev4` in Activity Log schema) |
 
 ---
 
@@ -35,50 +44,61 @@ Auditable, zero-secret GitHub Actions CI/CD governance layer for Azure infrastru
 ```text
 .
 ├── .github/workflows/
-│   ├── terraform.yml              # PR quality/security gates, sticky plan, gated apply
+│   ├── terraform.yml              # 7 PR gates, sticky plan comment, gated apply
 │   ├── drift-detection.yml        # Scheduled & manual drift detection (-detailed-exitcode)
-│   └── terraform-destroy.yml      # Gated workload teardown (confirm=destroy + production)
+│   └── terraform-destroy.yml      # Gated Stage-1 workload teardown (confirm=destroy)
 ├── bootstrap/
-│   ├── setup.sh                   # Idempotent Day-0 Azure + OIDC + RBAC + Key Vault setup
-│   └── teardown.sh                # Guarded Stage-2 bootstrap RG cleanup ($0 spend)
+│   ├── setup.sh                   # Idempotent Day-0 Azure, 3 UAMIs, OIDC, Key Vault & RBAC
+│   └── teardown.sh                # Guarded Stage-2 bootstrap RG & custom role cleanup
 ├── modules/
 │   ├── network/                   # data.azurerm_resource_group, VNet, subnets, NSGs
-│   ├── database/                  # Private DNS, PostgreSQL 16 Flexible Server (_wo auth)
-│   └── web/                       # Public IP, NIC, Ubuntu 24.04 Nginx VM
-├── docs/screenshots/              # Captured live proof-of-work screenshots
+│   ├── database/                  # Private DNS, PostgreSQL 16 (_wo auth + 5 logging params)
+│   ├── web/                       # Public IP, NIC, Ubuntu 24.04 VM (MI + JSON Nginx logs)
+│   └── observability/             # LAW, DCE, NginxAccess_CL, DCR, Diag, AppIns, Logic App,
+│                                  # Action Groups, Suppression, Alerts, Workbook, Budget
+├── docs/
+│   ├── runbooks/                  # 5 SRE Markdown triage & CLI remediation runbooks
+│   └── screenshots/               # Live proof-of-work screenshots
+├── tests/
+│   └── observability.tftest.hcl   # 9 offline mock_provider unit tests across all 4 modules
 ├── .checkov.yaml                  # Checkov policy config + documented lab trade-offs
 ├── .tflint.hcl                    # TFLint local-module + azurerm ruleset config
-├── .trivyignore                   # Trivy suppressions + inline engineering rationale
+├── .trivyignore                   # Trivy suppressions (AVD-AZU-0019/0024 cleared!)
 ├── backend.tf                     # Partial backend config (use_azuread_auth = true)
-├── main.tf                        # Root composition + ephemeral Key Vault secret read
-├── outputs.tf                     # Non-sensitive infrastructure outputs
-├── providers.tf                   # Terraform >= 1.11.0, azurerm ~> 4.20, random ~> 3.6
+├── main.tf                        # Root composition, ephemeral KV read, check "web_healthz"
+├── outputs.tf                     # Non-sensitive infrastructure & observability outputs
+├── providers.tf                   # Terraform >= 1.11.0, azurerm, random, http
 ├── terraform.tfvars.example       # Example local tfvars template
-├── variables.tf                   # Validated root variables
-├── ARCHITECTURE.md                # ADRs 001-008, scanner matrix, production roadmap
+├── variables.tf                   # Validated root inputs & declarative alert maps
+├── ARCHITECTURE.md                # ADRs 001–008, scanner matrix, findings, FinOps/Prod notes
 └── README.md
 ```
 
 ---
 
-## Quickstart & Clean Teardown
+## Quickstart & Two-Stage `$0/month` Teardown
 
 ### 1. Day-0 Azure Bootstrap
+Create a Fine-Grained GitHub PAT scoped strictly to **Only select repositories** (`MichaelOlivier96/azure-observability`) with **Issues: Read and write**, then run:
 ```bash
 az login
 ./bootstrap/setup.sh
 ```
 Save the printed values into **GitHub → Settings → Secrets and variables → Actions**:
-- **Secrets:** `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_PLAN_CLIENT_ID`, `AZURE_APPLY_CLIENT_ID`, `TF_STATE_RESOURCE_GROUP`, `TF_STATE_STORAGE_ACCOUNT`, `TF_STATE_CONTAINER`, `TF_KEY_VAULT_ID`
-- **Variable:** `SSH_PUBLIC_KEY`
+- **11 Secrets:** `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_PLAN_CLIENT_ID`, `AZURE_APPLY_CLIENT_ID`, `TF_STATE_RESOURCE_GROUP`, `TF_STATE_STORAGE_ACCOUNT`, `TF_STATE_CONTAINER`, `TF_KEY_VAULT_ID`, `TF_KEY_VAULT_URI`, `TF_ROUTER_UAMI_ID`, `OPERATOR_ALERT_EMAIL`
+- **1 Variable:** `SSH_PUBLIC_KEY`
 
 ### 2. GitHub Environment & Branch Ruleset
 1. Create a **`production`** Environment under **Settings → Environments** with **Required reviewers** enabled.
-2. Create an active **Ruleset** targeting `main` requiring pull requests and the **`Validate & Plan`** status check before merging.
+2. Create an active **Ruleset** targeting `main` requiring Pull Requests and the **`Validate & Plan`** status check.
 
 ### 3. Two-Stage Teardown (`$0/month` Cost Control)
-1. **Stage 1 (Workload via CI/CD):** Disable scheduled `drift-detection.yml`, run **`Terraform Destroy (Gated)`** (`workflow_dispatch`, input `confirm = destroy`), and approve the `production` Environment gate to destroy all 15 managed resources.
-2. **Stage 2 (Bootstrap Platform):** Once `twotier-dev-rg` is verified empty, clean up the remote state Storage Account, Key Vault, UAMIs, and Resource Groups:
+```bash
+# Disable scheduled drift detection before teardown
+gh workflow disable drift-detection.yml -R MichaelOlivier96/azure-observability
+```
+1. **Stage 1 (Workload via CI/CD):** Run **`Terraform Destroy (Gated)`** (`workflow_dispatch`, `confirm = destroy`) and approve the `production` Environment gate to destroy all 54 managed resources in `obs-dev-rg`.
+2. **Stage 2 (Bootstrap Platform):** Once `obs-dev-rg` is empty, remove both Resource Groups and the custom `Obs Logic App Callback Reader` role:
    ```bash
    ./bootstrap/teardown.sh --yes
    ```
@@ -87,46 +107,46 @@ Save the printed values into **GitHub → Settings → Secrets and variables →
 
 ## Live Verification Proofs
 
-### 1. Bootstrap, OIDC Federated Credentials & GitHub Secrets
-Idempotent provisioning of `tfcicd-bootstrap-rg`, pre-created `twotier-dev-rg`, Entra-only state storage, RBAC Key Vault, dual UAMIs, and GitHub secrets/variables:
+### 1. All 7 CI/CD PR Gates Green & Sticky Plan Comment
+PR #1 passed `fmt`, `validate`, `terraform test` (`9 passed, 0 failed`), `tflint`, `trivy`, `checkov` (`54 passed, 0 failed`), and live `terraform plan` (`54 to add, 0 to change, 0 to destroy`), updating one sticky PR comment in place:
 
-| Bootstrap Output (`setup.sh`) | OIDC / Secrets Configuration |
+![All 7 green PR CI/CD gates and sticky plan comment](docs/screenshots/01-pr-seven-green-gates.png)
+
+### 2. Advanced AMA Custom JSON Log Pipeline (`NginxAccess_CL`)
+Nginx structured JSON logs collected via `obs-dev-dce` + `obs-dev-vm-dcr` and parsed at ingestion time (`transform_kql`) into typed columns in `NginxAccess_CL`:
+
+![Log Analytics NginxAccess_CL typed columns](docs/screenshots/02-log-analytics-nginx-custom-table.png)
+
+### 3. Black-Box External Synthetic Availability (`/healthz`)
+Workspace-based Application Insights (`obs-dev-appi`) probing `http://<web-public-ip>/healthz` every 5 minutes from EMEA nodes (`France Central` and `West Europe`):
+
+![Application Insights Standard Availability Test](docs/screenshots/03-app-insights-availability-probe.png)
+
+### 4. `$0/month` Azure Monitor Golden Signals Workbook
+Parameterized workbook (`obs-dev-golden-signals-workbook`) deployed via `templatefile()` visualizing Nginx Golden Signals, EMEA probe availability, VM CPU + Heartbeat, and PostgreSQL/NSG audit logs:
+
+| Golden Signals & Availability | VM Health, PostgreSQL & NSG Audit |
 | :---: | :---: |
-| ![Bootstrap setup output part 1](docs/screenshots/bootstrap-setup.png) | ![GitHub Secrets and Variables](docs/screenshots/gh-secret-list.png) |
-| ![Bootstrap setup output part 2](docs/screenshots/bootstrap-setup1.png) | |
+| ![Azure Monitor Workbook top panels](docs/screenshots/04-azure-monitor-workbook.png) | ![Azure Monitor Workbook lower panels](docs/screenshots/04-azure-monitor-workbook-2.png) |
 
-### 2. Write-Only State Proof & Live Local-to-Remote State Migration
-Deployed 15 live resources locally first, verified `"administrator_password": null` in state (ADR-005), migrated state live via `terraform init -migrate-state -backend-config=backend.local.hcl` with `No changes`, and confirmed immutable blob versioning under `--auth-mode login`:
+### 5. Live Chaos Drills — Auto-Opened & Auto-Resolved GitHub Incident Issues
+All 4 live chaos drills (VM CPU saturation at `100%`, Nginx `5xx` spike + outage, private PostgreSQL slow query `2001ms` + failed auth, and out-of-band Click-Ops NSG rule edit) fired real Azure Monitor alerts, opened labeled GitHub Issues with runbook links, and auto-resolved after recovery *(issues #3–#15 closed with verification notes so full incident history remains auditable)*:
 
-| Ephemeral / Write-Only State Proof | Live State Migration (`terraform init -migrate-state`) |
+![Auto-opened and auto-resolved GitHub incident issues](docs/screenshots/05-github-incident-issues.png)
+
+### 6. Serverless Logic App Router & `secureData` Key Vault PAT Masking
+`obs-dev-incident-router` authenticated as `uami-obs-router`, read `github-incident-pat` from Key Vault with `runtimeConfiguration.secureData` masking inputs/outputs (*"Content not shown due to security configuration"*), and posted directly to the GitHub Issues API:
+
+![Logic App run history showing secureData masking](docs/screenshots/06-logic-app-securedata-run.png)
+
+### 7. Multi-Signal Azure Monitor Alerts Blade
+Fired and resolved alerts across Metric, KQL Log Search v2, Synthetic Availability, and Activity Log signals inside `obs-dev-rg`:
+
+![Azure Monitor Alerts blade](docs/screenshots/07-azure-monitor-alerts.png)
+
+### 8. Out-of-Band Click-Ops NSG Drift Detection (Exit Code `2`)
+Injected a temporary `ClickOps-Test-Deny` rule (`TCP 8888`) onto `obs-dev-web-nsg`. Alongside the real-time Activity Log alert (Issue #8), [`drift-detection.yml`](https://github.com/MichaelOlivier96/azure-observability/actions/runs/50780491951) caught the drift with exact **Exit Code `2`**:
+
+| Drift Detection Job Summary | Collapsible NSG Diff Output |
 | :---: | :---: |
-| ![Write-only null password in state](docs/screenshots/03-state-migration-bonus.png) | ![State migration part 1](docs/screenshots/03-state-migration1.png) |
-| ![Azure Storage Entra-only remote state](docs/screenshots/04-azure-remote-state.png) | ![State migration part 2](docs/screenshots/03-state-migration2.png) |
-
-### 3. Intentional Failure PR — Security Gates Blocking `main`
-Opened PR #1 with unformatted HCL and an insecure SSH rule (`22` from `*`). `fmt` and Checkov (`CKV_AZURE_10`) failed, skipped OIDC/Plan, posted the sticky PR status table, and kept `main` merge-blocked:
-
-![Failed PR checks part 1](docs/screenshots/05-pr-failed-checks.png)
-![Failed PR checks part 2](docs/screenshots/05-pr-failed-checks1.png)
-
-### 4. Fix & In-Place Sticky PR Plan Comment
-Removed the insecure SSH rule and added `deployed_via = "github-actions"`. All 6 gates passed and updated the **same** PR comment in-place with an in-place tag plan (`0 to add, 9 to change, 0 to destroy`), unblocking merge:
-
-![Passing PR sticky plan part 1](docs/screenshots/06-pr-sticky-plan.png)
-![Passing PR sticky plan part 2](docs/screenshots/06-pr-sticky-plan1.png)
-
-### 5. `production` Environment Approval Gate & OIDC Apply
-Merging PR #1 paused `Terraform Apply (Production)` prior to minting any OIDC JWT until manual approval, then applied all 9 tag updates via `uami-tfcicd-apply`:
-
-![Production environment approval gate](docs/screenshots/07-prod-approval-gate.png)
-
-### 6. Live Drift Detection (`-detailed-exitcode` = `2`)
-Injected an out-of-band Click-Ops tag (`clickops_drift=untracked_manual_change`) on `twotier-dev-vnet`; `drift-detection.yml` caught it immediately with exit code `2` and masked Subscription IDs in public logs:
-
-![Drift detection summary part 1](docs/screenshots/08-drift-detection.png)
-![Drift detection diff part 2](docs/screenshots/08-drift-detection1.png)
-
-### 7. Gated CI/CD Workload Teardown
-Executed `terraform-destroy.yml` behind both `confirm = destroy` and the `production` Environment approval gate to tear down all 15 managed Azure resources cleanly inside CI/CD:
-
-![Gated CI/CD Terraform destroy](docs/screenshots/09-gated-destroy.png)
+| ![Drift detection Exit Code 2 summary](docs/screenshots/08-drift-detection-exit-code-2.png) | ![Drift detection ClickOps NSG diff](docs/screenshots/08-drift-detection-exit-code-2-diff.png) |
