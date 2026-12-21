@@ -213,7 +213,7 @@ resource "azurerm_monitor_data_collection_rule" "this" {
       source
       | extend d = parse_json(RawData)
       | project
-          TimeGenerated = coalesce(todatetime(d["time"]), TimeGenerated),
+          TimeGenerated = iff(isnotnull(todatetime(d["time"])), todatetime(d["time"]), TimeGenerated),
           RemoteAddr    = tostring(d["remote_addr"]),
           Method        = tostring(d["method"]),
           Uri           = tostring(d["uri"]),
